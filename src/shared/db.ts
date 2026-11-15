@@ -1,0 +1,93 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { AppConfigSchema, ConfigPatchSchema, type AppConfig, type ConfigPatch } from './schemas.js';
+
+const CONFIG_KEY = 'app_config';
+
+export interface ConfigStoreOptions {
+  dbPath: string;
+  envDefaults?: Partial<AppConfig>;
+}
+
+/**
+ * Lightweight SQLite WAL store for runtime settings with schema-validated merge updates.
+ */
+export class ConfigStore {
+  private readonly db: DatabaseSync;
+
+  constructor(options: ConfigStoreOptions) {
+    if (options.dbPath !== ':memory:') {
+      fs.mkdirSync(path.dirname(options.dbPath), { recursive: true });
+    }
+
+    this.db = new DatabaseSync(options.dbPath);
+    this.db.exec('PRAGMA journal_mode = WAL;');
+    this.db.exec('PRAGMA busy_timeout = 5000;');
+    this.db.exec('PRAGMA synchronous = NORMAL;');
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+    `);
+
+    const existing = this.readRawConfig();
+    if (!existing) {
+      const initial = AppConfigSchema.parse(options.envDefaults ?? {});
+      this.writeRawConfig(initial);
+    }
+  }
+
+  getConfig(): AppConfig {
+    const raw = this.readRawConfig();
+    if (!raw) {
+      return AppConfigSchema.parse({});
+    }
+    const parsed = AppConfigSchema.safeParse(raw);
+    return parsed.success ? parsed.data : AppConfigSchema.parse({});
+  }
+
+  updateConfig(patch: ConfigPatch): AppConfig {
+    const validatedPatch = ConfigPatchSchema.parse(patch);
+    const current = this.getConfig();
+    const merged = AppConfigSchema.parse({
+      target: validatedPatch.target ?? current.target,
+      sourceMode: validatedPatch.sourceMode ?? current.sourceMode,
+      tts: { ...current.tts, ...validatedPatch.tts },
+      filters: { ...current.filters, ...validatedPatch.filters },
+      obs: { ...current.obs, ...validatedPatch.obs },
+    });
+    this.writeRawConfig(merged);
+    return merged;
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  private readRawConfig(): unknown {
+    const stmt = this.db.prepare('SELECT value FROM settings WHERE key = ?');
+    const row = stmt.get(CONFIG_KEY) as { value?: string } | undefined;
+    if (!row?.value) {
+      return null;
+    }
+    try {
+      return JSON.parse(row.value) as unknown;
+    } catch {
+      return null;
+    }
+  }
+
+  private writeRawConfig(config: AppConfig): void {
+    const stmt = this.db.prepare(`
+      INSERT INTO settings (key, value, updated_at)
+      VALUES (?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET
+        value = excluded.value,
+        updated_at = excluded.updated_at;
+    `);
+    stmt.run(CONFIG_KEY, JSON.stringify(config), new Date().toISOString());
+  }
+}

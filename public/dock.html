@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Panel de Control — YT Chat TTS</title>
+    <link rel="stylesheet" href="/styles.css" />
+    <script type="module" src="/dock.js"></script>
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="top-bar">
+        <h1>YT Chat TTS</h1>
+        <div class="status-pills">
+          <span id="pill-source" class="pill" data-tone="neutral">Chat: Desconectado</span>
+          <span id="pill-tts" class="pill" data-tone="ok">TTS: Activo</span>
+          <span id="pill-obs" class="pill" data-tone="neutral">OBS: Sin conexión</span>
+          <span id="pill-audio-route" class="pill" data-tone="ok">Salida: Solo Audífonos</span>
+        </div>
+      </header>
+
+      <div id="player-missing-banner" class="banner-warn hidden" role="alert">
+        <span
+          >No hay ningún reproductor <code>/player</code> conectado. Ábrelo como Fuente de Navegador
+          en OBS (con "Controlar audio vía OBS") o en otra pestaña.</span
+        >
+        <a href="/player" target="_blank" rel="noopener">Abrir /player</a>
+      </div>
+
+      <main class="main-stack">
+        <section class="card" aria-labelledby="heading-stream">
+          <h2 id="heading-stream">Conexión al directo (Solo Lectura)</h2>
+          <form id="source-form" class="field-row" novalidate>
+            <div class="field field-wide">
+              <label for="target-input">URL, Video ID o @canal de YouTube</label>
+              <input
+                id="target-input"
+                type="text"
+                placeholder="https://youtube.com/watch?v=... o @TuCanal"
+                autocomplete="off"
+              />
+            </div>
+            <div class="field">
+              <label for="source-mode-select">Modo de lectura</label>
+              <select id="source-mode-select">
+                <option value="auto">Híbrido (InnerTube + Respaldo gRPC)</option>
+                <option value="innertube">Solo InnerTube (0 cuota)</option>
+                <option value="grpc">Solo gRPC Oficial (API Key)</option>
+                <option value="mock">Simulación (--mock-chat)</option>
+              </select>
+            </div>
+            <button id="btn-connect" type="submit" class="btn btn-primary">
+              Guardar y Conectar
+            </button>
+          </form>
+          <p id="source-status-detail" class="msg-meta" style="margin: 0">
+            Esperando configuración...
+          </p>
+        </section>
+
+        <section class="card" aria-labelledby="heading-controls">
+          <h2 id="heading-controls">Controles en vivo</h2>
+          <div class="controls-grid">
+            <button id="btn-pause" type="button" class="btn btn-primary" aria-pressed="false">
+              Pausar TTS
+            </button>
+            <button id="btn-skip" type="button" class="btn btn-danger">Saltar mensaje</button>
+            <button id="btn-clear" type="button" class="btn">Vaciar cola</button>
+            <button id="btn-stream-audio" type="button" class="btn" aria-pressed="false">
+              Enviar al directo: NO
+            </button>
+          </div>
+          <form id="test-speech-form" class="field-row">
+            <div class="field">
+              <label for="test-text-input">Mensaje de prueba rápida</label>
+              <input
+                id="test-text-input"
+                type="text"
+                value="Prueba rápida de audífonos y voz"
+                maxlength="200"
+              />
+            </div>
+            <button id="btn-test-speech" type="submit" class="btn">Probar voz</button>
+          </form>
+        </section>
+
+        <section class="card" aria-labelledby="heading-stats">
+          <h2 id="heading-stats">Métricas de sesión</h2>
+          <div class="stats-row">
+            <div class="stat-box">
+              <span class="stat-label">Recibidos</span>
+              <span id="stat-received" class="stat-val">0</span>
+            </div>
+            <div class="stat-box">
+              <span class="stat-label">Leídos</span>
+              <span id="stat-spoken" class="stat-val">0</span>
+            </div>
+            <div class="stat-box">
+              <span class="stat-label">Filtrados</span>
+              <span id="stat-filtered" class="stat-val">0</span>
+            </div>
+            <div class="stat-box">
+              <span class="stat-label">En cola</span>
+              <span id="stat-queued" class="stat-val">0</span>
+            </div>
+            <div class="stat-box">
+              <span class="stat-label">Cache hits</span>
+              <span id="stat-cache" class="stat-val">0</span>
+            </div>
+            <div class="stat-box">
+              <span class="stat-label">Respaldo SAPI</span>
+              <span id="stat-fallbacks" class="stat-val">0</span>
+            </div>
+          </div>
+        </section>
+
+        <section class="card" aria-labelledby="heading-settings">
+          <details>
+            <summary id="heading-settings">Voz TTS, Anti-Spam y OBS WebSocket</summary>
+            <form
+              id="settings-form"
+              style="display: flex; flex-direction: column; gap: 10px; margin-top: 8px"
+            >
+              <div class="field-row">
+                <div class="field">
+                  <label for="voice-select">Voz Edge TTS</label>
+                  <select id="voice-select"></select>
+                </div>
+                <div class="field">
+                  <label for="engine-mode-select">Motor TTS</label>
+                  <select id="engine-mode-select">
+                    <option value="auto">Automático (Edge + SAPI offline)</option>
+                    <option value="edge">Solo Microsoft Edge TTS</option>
+                    <option value="sapi">Solo Windows SAPI5 (Offline)</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="rate-input">Velocidad (ej. +0%, +15%)</label>
+                  <input id="rate-input" type="text" pattern="^(\+|-)\d+%$" value="+0%" />
+                </div>
+                <div class="field">
+                  <label for="pitch-input">Tono (ej. +0Hz, -5Hz)</label>
+                  <input id="pitch-input" type="text" pattern="^(\+|-)\d+Hz$" value="+0Hz" />
+                </div>
+              </div>
+
+              <div class="field-row">
+                <div class="field">
+                  <label for="cooldown-input">Cooldown por usuario (ms)</label>
+                  <input id="cooldown-input" type="number" min="0" max="120000" step="500" />
+                </div>
+                <div class="field">
+                  <label for="maxlen-input">Longitud máxima (caracteres)</label>
+                  <input id="maxlen-input" type="number" min="20" max="500" />
+                </div>
+                <div class="field">
+                  <label for="blocked-users-input">Usuarios bloqueados (coma)</label>
+                  <input id="blocked-users-input" type="text" />
+                </div>
+              </div>
+
+              <div class="field-row">
+                <div class="field">
+                  <label for="obs-url-input">OBS WebSocket URL</label>
+                  <input id="obs-url-input" type="text" />
+                </div>
+                <div class="field">
+                  <label for="obs-password-input">OBS Password (opcional)</label>
+                  <input id="obs-password-input" type="password" autocomplete="off" />
+                </div>
+                <div class="field">
+                  <label for="obs-player-name-input">Nombre Fuente Player en OBS</label>
+                  <input id="obs-player-name-input" type="text" />
+                </div>
+              </div>
+
+              <div class="checkbox-row">
+                <label class="check-label">
+                  <input id="chk-tts-enabled" type="checkbox" />
+                  <span>Lectura TTS habilitada</span>
+                </label>
+                <label class="check-label">
+                  <input id="chk-speak-author" type="checkbox" />
+                  <span>Decir "Usuario dice..."</span>
+                </label>
+                <label class="check-label">
+                  <input id="chk-strip-urls" type="checkbox" />
+                  <span>Eliminar enlaces (URLs)</span>
+                </label>
+                <label class="check-label">
+                  <input id="chk-ignore-commands" type="checkbox" />
+                  <span>Ignorar comandos (!cmd)</span>
+                </label>
+                <label class="check-label">
+                  <input id="chk-members-only" type="checkbox" />
+                  <span>Solo Miembros / Super Chats</span>
+                </label>
+                <label class="check-label">
+                  <input id="chk-obs-enabled" type="checkbox" />
+                  <span>Conectar OBS WebSocket</span>
+                </label>
+              </div>
+
+              <div>
+                <button id="btn-save-settings" type="submit" class="btn btn-primary">
+                  Guardar ajustes
+                </button>
+              </div>
+            </form>
+          </details>
+        </section>
+
+        <div class="split-cols">
+          <section class="card" aria-labelledby="heading-queue">
+            <h2 id="heading-queue">Cola prioritaria (<span id="queue-count">0</span>)</h2>
+            <div id="queue-list" class="list-scroll" aria-live="polite"></div>
+          </section>
+
+          <section class="card" aria-labelledby="heading-feed">
+            <h2 id="heading-feed">Historial reciente</h2>
+            <div id="feed-list" class="list-scroll" aria-live="polite"></div>
+          </section>
+        </div>
+      </main>
+    </div>
+
+    <div id="toast" class="toast" popover="manual" role="status" aria-live="polite">
+      <span id="toast-message"></span>
+      <button
+        id="toast-close"
+        type="button"
+        class="btn"
+        style="min-block-size: 30px; min-inline-size: 30px; padding: 2px 8px"
+      >
+        Cerrar
+      </button>
+    </div>
+  </body>
+</html>

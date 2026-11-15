@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Reproductor TTS — YT Chat TTS</title>
+    <link rel="stylesheet" href="/styles.css" />
+    <script type="module" src="/player.js"></script>
+  </head>
+  <body class="player-page">
+    <main class="player-shell">
+      <header class="top-bar">
+        <h1>Reproductor de Audio TTS</h1>
+        <div class="status-pills">
+          <span id="player-ws-pill" class="pill" data-tone="neutral">Conectando...</span>
+          <span id="player-route-pill" class="pill" data-tone="ok">Solo Audífonos</span>
+        </div>
+      </header>
+
+      <div id="autoplay-banner" class="banner-warn hidden" role="alert">
+        <span>El navegador bloqueó el audio automático. Haz clic para activarlo:</span>
+        <button id="btn-unlock-audio" type="button" class="btn btn-primary">Activar audio</button>
+      </div>
+
+      <section
+        id="now-playing-card"
+        class="now-playing-card"
+        data-active="false"
+        aria-live="polite"
+      >
+        <div class="msg-head">
+          <span id="now-author" class="msg-author">En espera</span>
+          <span id="now-provider" class="msg-meta">Sin reproducción activa</span>
+        </div>
+        <p id="now-text" class="now-playing-text">Esperando mensajes del chat...</p>
+      </section>
+
+      <section id="sink-panel" class="card hidden" aria-labelledby="heading-sink">
+        <h2 id="heading-sink">Dispositivo de salida (fuera de OBS)</h2>
+        <div class="field-row">
+          <div class="field">
+            <label for="sink-select">Audífonos / Salida de audio</label>
+            <select id="sink-select"></select>
+          </div>
+          <button id="btn-refresh-sinks" type="button" class="btn">Actualizar</button>
+        </div>
+      </section>
+
+      <audio id="tts-audio" preload="auto"></audio>
+    </main>
+
+    <div id="toast" class="toast" popover="manual" role="status" aria-live="polite">
+      <span id="toast-message"></span>
+      <button
+        id="toast-close"
+        type="button"
+        class="btn"
+        style="min-block-size: 30px; min-inline-size: 30px; padding: 2px 8px"
+      >
+        Cerrar
+      </button>
+    </div>
+  </body>
+</html>

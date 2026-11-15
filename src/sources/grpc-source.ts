@@ -1,0 +1,399 @@
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import * as grpc from '@grpc/grpc-js';
+import * as protoLoader from '@grpc/proto-loader';
+import type { ChatEvent, ChatMessageKind } from '../shared/schemas.js';
+import {
+  computePriority,
+  extractYouTubeTarget,
+  type ChatSource,
+  type SourceCallbacks,
+} from './types.js';
+
+export interface GrpcProtoAuthorDetails {
+  channel_id?: string;
+  display_name?: string;
+  is_verified?: boolean;
+  is_chat_owner?: boolean;
+  is_chat_sponsor?: boolean;
+  is_chat_moderator?: boolean;
+}
+
+export interface GrpcProtoSnippet {
+  type?: string | number;
+  author_channel_id?: string;
+  published_at?: string;
+  display_message?: string;
+  text_message_details?: { message_text?: string };
+  super_chat_details?: {
+    amount_micros?: string | number;
+    currency?: string;
+    amount_display_string?: string;
+    user_comment?: string;
+  };
+  super_sticker_details?: {
+    amount_micros?: string | number;
+    currency?: string;
+    amount_display_string?: string;
+    super_sticker_metadata?: { alt_text?: string };
+  };
+  new_sponsor_details?: { member_level_name?: string };
+  member_milestone_chat_details?: { member_month?: number; user_comment?: string };
+  membership_gifting_details?: { gift_memberships_count?: number };
+}
+
+export interface GrpcProtoMessage {
+  id?: string;
+  snippet?: GrpcProtoSnippet;
+  author_details?: GrpcProtoAuthorDetails;
+}
+
+export interface GrpcStreamListResponse {
+  offline_at?: string;
+  next_page_token?: string;
+  items?: GrpcProtoMessage[];
+}
+
+export interface GrpcStreamListRequest {
+  live_chat_id: string;
+  part: string[];
+  max_results?: number;
+  page_token?: string;
+  hl?: string;
+}
+
+export interface GrpcReadableStream {
+  on(event: 'data', listener: (response: GrpcStreamListResponse) => void): this;
+  on(event: 'error', listener: (error: Error) => void): this;
+  on(event: 'end', listener: () => void): this;
+  cancel(): void;
+  removeAllListeners(): void;
+}
+
+export interface GrpcChatClient {
+  StreamList(request: GrpcStreamListRequest, metadata: grpc.Metadata): GrpcReadableStream;
+  close(): void;
+}
+
+export interface GrpcSourceOptions {
+  apiKey: string;
+  endpoint?: string;
+  protoPath?: string;
+  hl?: string;
+  fetchFn?: typeof fetch;
+  clientFactory?: (endpoint: string) => Promise<GrpcChatClient>;
+}
+
+const DEFAULT_ENDPOINT = 'youtube.googleapis.com:443';
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const DEFAULT_PROTO_PATH = path.resolve(__dirname, '../../proto/stream_list.proto');
+
+async function createDefaultClient(endpoint: string, protoPath: string): Promise<GrpcChatClient> {
+  const packageDef = await protoLoader.load(protoPath, {
+    keepCase: true,
+    longs: String,
+    enums: String,
+    defaults: true,
+    oneofs: true,
+  });
+  const loaded = grpc.loadPackageDefinition(packageDef) as unknown as {
+    youtube?: {
+      api?: {
+        v3?: {
+          V3DataLiveChatMessageService?: new (
+            address: string,
+            creds: grpc.ChannelCredentials,
+          ) => GrpcChatClient;
+        };
+      };
+    };
+  };
+
+  const ServiceCtor = loaded.youtube?.api?.v3?.V3DataLiveChatMessageService;
+  if (!ServiceCtor) {
+    throw new Error('Failed to load youtube.api.v3.V3DataLiveChatMessageService from proto');
+  }
+
+  return new ServiceCtor(endpoint, grpc.credentials.createSsl());
+}
+
+export class GrpcOfficialSource implements ChatSource {
+  readonly name = 'grpc' as const;
+  private readonly apiKey: string;
+  private readonly endpoint: string;
+  private readonly protoPath: string;
+  private readonly hl: string;
+  private readonly fetchFn: typeof fetch;
+  private readonly clientFactory?: (endpoint: string) => Promise<GrpcChatClient>;
+
+  private client: GrpcChatClient | null = null;
+  private stream: GrpcReadableStream | null = null;
+  private stopped = false;
+  private nextPageToken: string | undefined;
+  private quotaUnitsUsed = 0;
+
+  constructor(options: GrpcSourceOptions) {
+    this.apiKey = options.apiKey.trim();
+    this.endpoint = options.endpoint ?? DEFAULT_ENDPOINT;
+    this.protoPath = options.protoPath ?? DEFAULT_PROTO_PATH;
+    this.hl = options.hl ?? 'es';
+    this.fetchFn = options.fetchFn ?? fetch;
+    this.clientFactory = options.clientFactory;
+  }
+
+  getNextPageToken(): string | undefined {
+    return this.nextPageToken;
+  }
+
+  getQuotaUnitsUsed(): number {
+    return this.quotaUnitsUsed;
+  }
+
+  async start(target: string, callbacks: SourceCallbacks): Promise<void> {
+    await this.stop();
+    this.stopped = false;
+
+    if (!this.apiKey) {
+      throw new Error('YOUTUBE_API_KEY es requerida para el respaldo gRPC oficial');
+    }
+
+    const parsed = extractYouTubeTarget(target);
+    if (!parsed) {
+      throw new Error(`Objetivo YouTube inválido para gRPC: "${target}"`);
+    }
+
+    let resolvedVideoId: string | null = null;
+    let liveChatId: string;
+
+    if (parsed.kind === 'liveChatId') {
+      liveChatId = parsed.liveChatId;
+    } else if (parsed.kind === 'videoId') {
+      resolvedVideoId = parsed.videoId;
+      callbacks.onStatus({
+        state: 'connecting',
+        activeProvider: 'grpc',
+        target,
+        resolvedVideoId,
+        message: 'Resolviendo activeLiveChatId vía Data API v3...',
+        reconnectAttempts: 0,
+        quotaUnitsUsed: this.quotaUnitsUsed,
+      });
+      liveChatId = await this.fetchLiveChatIdByVideoId(parsed.videoId);
+    } else {
+      throw new Error(
+        'gRPC oficial requiere Video ID o URL con v=... (no soporta @handle directo sin resolver)',
+      );
+    }
+
+    if (this.stopped) {
+      return;
+    }
+
+    const client = this.clientFactory
+      ? await this.clientFactory(this.endpoint)
+      : await createDefaultClient(this.endpoint, this.protoPath);
+    if (this.stopped) {
+      client.close();
+      return;
+    }
+    this.client = client;
+
+    const metadata = new grpc.Metadata();
+    metadata.add('x-goog-api-key', this.apiKey);
+
+    const request: GrpcStreamListRequest = {
+      live_chat_id: liveChatId,
+      part: ['id', 'snippet', 'authorDetails'],
+      max_results: 200,
+      hl: this.hl,
+      ...(this.nextPageToken ? { page_token: this.nextPageToken } : {}),
+    };
+
+    this.quotaUnitsUsed += 5;
+    const stream = client.StreamList(request, metadata);
+    this.stream = stream;
+
+    callbacks.onStatus({
+      state: 'connected',
+      activeProvider: 'grpc',
+      target,
+      resolvedVideoId,
+      message: `Conectado vía gRPC oficial (${this.quotaUnitsUsed} unidades de cuota usadas)`,
+      reconnectAttempts: 0,
+      quotaUnitsUsed: this.quotaUnitsUsed,
+    });
+
+    stream.on('data', (response: GrpcStreamListResponse) => {
+      if (this.stopped) {
+        return;
+      }
+
+      if (response.next_page_token) {
+        this.nextPageToken = response.next_page_token;
+      }
+
+      if (Array.isArray(response.items)) {
+        for (const item of response.items) {
+          const event = this.mapProtoMessage(item);
+          if (event) {
+            callbacks.onEvent(event);
+          }
+        }
+      }
+
+      if (response.offline_at) {
+        callbacks.onStatus({
+          state: 'disconnected',
+          activeProvider: 'grpc',
+          target,
+          resolvedVideoId,
+          message: `Transmisión finalizada (${response.offline_at})`,
+          reconnectAttempts: 0,
+          quotaUnitsUsed: this.quotaUnitsUsed,
+        });
+      }
+    });
+
+    stream.on('error', (err: Error) => {
+      if (this.stopped) {
+        return;
+      }
+      callbacks.onError?.(err);
+    });
+
+    stream.on('end', () => {
+      if (this.stopped) {
+        return;
+      }
+      callbacks.onError?.(new Error('El stream gRPC oficial terminó inesperadamente'));
+    });
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true;
+    if (this.stream) {
+      try {
+        this.stream.removeAllListeners();
+        this.stream.cancel();
+      } catch {
+        // Ignore teardown failures
+      }
+      this.stream = null;
+    }
+    if (this.client) {
+      try {
+        this.client.close();
+      } catch {
+        // Ignore client close errors
+      }
+      this.client = null;
+    }
+  }
+
+  private async fetchLiveChatIdByVideoId(videoId: string): Promise<string> {
+    this.quotaUnitsUsed += 1;
+    const url = new URL('https://www.googleapis.com/youtube/v3/videos');
+    url.searchParams.set('part', 'liveStreamingDetails');
+    url.searchParams.set('id', videoId);
+    url.searchParams.set('key', this.apiKey);
+
+    const res = await this.fetchFn(url);
+    if (!res.ok) {
+      throw new Error(`Error YouTube videos.list (${res.status}) al buscar activeLiveChatId`);
+    }
+
+    const body = (await res.json()) as {
+      items?: Array<{ liveStreamingDetails?: { activeLiveChatId?: string } }>;
+    };
+    const activeLiveChatId = body.items?.[0]?.liveStreamingDetails?.activeLiveChatId;
+    if (!activeLiveChatId) {
+      throw new Error(`El video ${videoId} no tiene un activeLiveChatId activo`);
+    }
+    return activeLiveChatId;
+  }
+
+  private mapProtoMessage(msg: GrpcProtoMessage): ChatEvent | null {
+    const id = msg.id?.trim();
+    const snippet = msg.snippet;
+    if (!id || !snippet) {
+      return null;
+    }
+
+    const rawType = String(snippet.type ?? '');
+    const author = msg.author_details;
+    const isOwner = Boolean(author?.is_chat_owner);
+    const isModerator = Boolean(author?.is_chat_moderator);
+    const isMember = Boolean(author?.is_chat_sponsor);
+    const isVerified = Boolean(author?.is_verified);
+
+    let kind: ChatMessageKind | null = null;
+    let isSuperChat = false;
+    let text = snippet.display_message ?? '';
+    let amountDisplay: string | undefined;
+    let amountMicros: number | undefined;
+    let currency: string | undefined;
+
+    if (rawType === 'TEXT_MESSAGE_EVENT' || rawType === '1') {
+      kind = 'text';
+      text = snippet.text_message_details?.message_text ?? text;
+    } else if (rawType === 'SUPER_CHAT_EVENT' || rawType === '15') {
+      kind = 'superchat';
+      isSuperChat = true;
+      text = snippet.super_chat_details?.user_comment ?? text;
+      amountDisplay = snippet.super_chat_details?.amount_display_string;
+      amountMicros = snippet.super_chat_details?.amount_micros
+        ? Number(snippet.super_chat_details.amount_micros)
+        : undefined;
+      currency = snippet.super_chat_details?.currency;
+    } else if (rawType === 'SUPER_STICKER_EVENT' || rawType === '16') {
+      kind = 'supersticker';
+      isSuperChat = true;
+      text = snippet.super_sticker_details?.super_sticker_metadata?.alt_text ?? 'Super Sticker';
+      amountDisplay = snippet.super_sticker_details?.amount_display_string;
+      amountMicros = snippet.super_sticker_details?.amount_micros
+        ? Number(snippet.super_sticker_details.amount_micros)
+        : undefined;
+      currency = snippet.super_sticker_details?.currency;
+    } else if (rawType === 'NEW_SPONSOR_EVENT' || rawType === '7') {
+      kind = 'membership';
+      text =
+        snippet.display_message ||
+        `Nuevo miembro (${snippet.new_sponsor_details?.member_level_name ?? 'Canal'})`;
+    } else if (rawType === 'MEMBER_MILESTONE_CHAT_EVENT' || rawType === '17') {
+      kind = 'membership';
+      text =
+        snippet.member_milestone_chat_details?.user_comment ||
+        snippet.display_message ||
+        'Aniversario de miembro';
+    } else if (rawType === 'MEMBERSHIP_GIFTING_EVENT' || rawType === '18') {
+      kind = 'gift_membership';
+      const count = snippet.membership_gifting_details?.gift_memberships_count ?? 1;
+      text = snippet.display_message || `Regaló ${count} membresías`;
+    }
+
+    if (!kind) {
+      return null;
+    }
+
+    return {
+      id,
+      source: 'grpc',
+      kind,
+      priority: computePriority({
+        isSuperChat,
+        isMember: isMember || kind === 'membership' || kind === 'gift_membership',
+      }),
+      authorId: author?.channel_id ?? snippet.author_channel_id ?? '',
+      authorName: author?.display_name ?? 'Usuario',
+      isOwner,
+      isModerator,
+      isMember: isMember || kind === 'membership' || kind === 'gift_membership',
+      isVerified,
+      text,
+      amountDisplay,
+      amountMicros: Number.isFinite(amountMicros) ? amountMicros : undefined,
+      currency,
+      publishedAt: snippet.published_at ?? new Date().toISOString(),
+    };
+  }
+}

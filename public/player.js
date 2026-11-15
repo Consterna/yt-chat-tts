@@ -1,0 +1,274 @@
+const $ = (id) => document.getElementById(id);
+
+const els = {
+  wsPill: $('player-ws-pill'),
+  routePill: $('player-route-pill'),
+  autoplayBanner: $('autoplay-banner'),
+  btnUnlock: $('btn-unlock-audio'),
+  nowCard: $('now-playing-card'),
+  nowAuthor: $('now-author'),
+  nowProvider: $('now-provider'),
+  nowText: $('now-text'),
+  sinkPanel: $('sink-panel'),
+  sinkSelect: $('sink-select'),
+  btnRefreshSinks: $('btn-refresh-sinks'),
+  audio: $('tts-audio'),
+  toast: $('toast'),
+  toastMessage: $('toast-message'),
+  toastClose: $('toast-close'),
+};
+
+let ws = null;
+let reconnectTimer = null;
+let currentSpeech = null;
+let pendingAutoplaySpeech = null;
+let selectedSinkId = localStorage.getItem('yt_chat_tts_sink_id') || '';
+
+function showToast(level, message) {
+  if (!els.toast || !els.toastMessage) return;
+  els.toast.dataset.level = level;
+  els.toastMessage.textContent = message;
+  try {
+    if (!els.toast.matches(':popover-open')) {
+      els.toast.showPopover();
+    }
+  } catch {
+    // Ignore unsupported popover environment
+  }
+}
+
+els.toastClose?.addEventListener('click', () => {
+  try {
+    els.toast.hidePopover();
+  } catch {
+    // Ignore hide failure
+  }
+});
+
+function sendWs(msg) {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(msg));
+  }
+}
+
+function updateRoutePill(streamAudio) {
+  if (!els.routePill) return;
+  els.routePill.textContent = streamAudio ? 'Directo + Audífonos' : 'Solo Audífonos';
+  els.routePill.dataset.tone = streamAudio ? 'warn' : 'ok';
+}
+
+function renderNowPlaying(speech) {
+  if (!els.nowCard || !els.nowAuthor || !els.nowProvider || !els.nowText) return;
+  if (!speech) {
+    els.nowCard.dataset.active = 'false';
+    els.nowCard.dataset.priority = 'normal';
+    els.nowAuthor.textContent = 'En espera';
+    els.nowProvider.textContent = 'Sin reproducción activa';
+    els.nowText.textContent = 'Esperando mensajes del chat...';
+    return;
+  }
+
+  const ev = speech.item.event;
+  els.nowCard.dataset.active = 'true';
+  els.nowCard.dataset.priority = ev.priority;
+  els.nowAuthor.textContent = ev.amountDisplay
+    ? `${ev.authorName} (${ev.amountDisplay})`
+    : ev.authorName;
+  els.nowProvider.textContent = `Motor: ${speech.provider.toUpperCase()}`;
+  els.nowText.textContent = speech.item.spokenText;
+}
+
+async function applySinkIdIfSupported() {
+  if (!els.audio || typeof els.audio.setSinkId !== 'function' || !selectedSinkId) {
+    return;
+  }
+  try {
+    await els.audio.setSinkId(selectedSinkId);
+  } catch {
+    // Sink selection can be restricted in embedded browsers; fall back silently
+  }
+}
+
+async function playSpeech(speech) {
+  if (!els.audio || !speech) return;
+  currentSpeech = speech;
+  pendingAutoplaySpeech = null;
+  renderNowPlaying(speech);
+  await applySinkIdIfSupported();
+
+  els.audio.src = speech.audioUrl;
+  try {
+    await els.audio.play();
+    els.autoplayBanner?.classList.add('hidden');
+  } catch (err) {
+    const isBlocked = err && err.name === 'NotAllowedError';
+    if (isBlocked) {
+      pendingAutoplaySpeech = speech;
+      els.autoplayBanner?.classList.remove('hidden');
+      return;
+    }
+    const reason = err instanceof Error ? err.message : 'Error al reproducir audio';
+    showToast('warn', reason);
+    sendWs({ type: 'playback_error', itemId: speech.item.id, reason });
+    currentSpeech = null;
+    renderNowPlaying(null);
+  }
+}
+
+function stopCurrentPlayback(itemId) {
+  if (itemId && currentSpeech && currentSpeech.item.id !== itemId) {
+    return;
+  }
+  if (els.audio) {
+    els.audio.pause();
+    els.audio.removeAttribute('src');
+    els.audio.load();
+  }
+  pendingAutoplaySpeech = null;
+  currentSpeech = null;
+  renderNowPlaying(null);
+}
+
+els.audio?.addEventListener('ended', () => {
+  const finished = currentSpeech;
+  currentSpeech = null;
+  renderNowPlaying(null);
+  if (finished) {
+    sendWs({ type: 'playback_ended', itemId: finished.item.id });
+  }
+});
+
+els.audio?.addEventListener('error', () => {
+  const failed = currentSpeech;
+  if (!failed) return;
+  currentSpeech = null;
+  renderNowPlaying(null);
+  sendWs({
+    type: 'playback_error',
+    itemId: failed.item.id,
+    reason: 'No se pudo decodificar el audio TTS',
+  });
+});
+
+els.btnUnlock?.addEventListener('click', () => {
+  els.autoplayBanner?.classList.add('hidden');
+  if (pendingAutoplaySpeech) {
+    const retry = pendingAutoplaySpeech;
+    pendingAutoplaySpeech = null;
+    void playSpeech(retry);
+  }
+});
+
+async function initSinkSelectorOutsideObs() {
+  const isInsideObs = typeof window.obsstudio !== 'undefined';
+  if (
+    isInsideObs ||
+    !els.sinkPanel ||
+    !els.sinkSelect ||
+    !navigator.mediaDevices?.enumerateDevices ||
+    typeof HTMLMediaElement.prototype.setSinkId !== 'function'
+  ) {
+    return;
+  }
+
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const outputs = devices.filter((d) => d.kind === 'audiooutput');
+    if (outputs.length === 0) return;
+
+    els.sinkPanel.classList.remove('hidden');
+    els.sinkSelect.replaceChildren();
+    for (const dev of outputs) {
+      const opt = document.createElement('option');
+      opt.value = dev.deviceId;
+      opt.textContent = dev.label || `Salida (${dev.deviceId.slice(0, 8)})`;
+      els.sinkSelect.appendChild(opt);
+    }
+    if (selectedSinkId) {
+      els.sinkSelect.value = selectedSinkId;
+    }
+  } catch {
+    // Ignore device enumeration permission denial
+  }
+}
+
+els.sinkSelect?.addEventListener('change', () => {
+  selectedSinkId = els.sinkSelect.value;
+  localStorage.setItem('yt_chat_tts_sink_id', selectedSinkId);
+  void applySinkIdIfSupported();
+});
+
+els.btnRefreshSinks?.addEventListener('click', () => {
+  void initSinkSelectorOutsideObs();
+});
+
+window.addEventListener('obsSourceVisibleChanged', (event) => {
+  const visible = Boolean(event?.detail?.visible ?? true);
+  if (els.nowCard) {
+    els.nowCard.hidden = !visible;
+  }
+});
+
+function connectWs() {
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  ws = new WebSocket(`${proto}//${location.host}/ws?role=player`);
+
+  ws.addEventListener('open', () => {
+    if (els.wsPill) {
+      els.wsPill.textContent = 'Reproductor Conectado';
+      els.wsPill.dataset.tone = 'ok';
+    }
+  });
+
+  ws.addEventListener('message', (ev) => {
+    let msg;
+    try {
+      msg = JSON.parse(ev.data);
+    } catch {
+      return;
+    }
+
+    switch (msg.type) {
+      case 'snapshot': {
+        const snap = msg.payload;
+        if (els.audio && typeof snap.config?.tts?.volume === 'number') {
+          els.audio.volume = snap.config.tts.volume;
+        }
+        updateRoutePill(snap.obsStreamAudio);
+        if (
+          snap.currentSpeech &&
+          (!currentSpeech || currentSpeech.item.id !== snap.currentSpeech.item.id)
+        ) {
+          void playSpeech(snap.currentSpeech);
+        }
+        break;
+      }
+      case 'play_audio':
+        void playSpeech(msg.payload);
+        break;
+      case 'stop_audio':
+        stopCurrentPlayback(msg.payload?.itemId);
+        break;
+      case 'obs_status':
+        updateRoutePill(Boolean(msg.payload?.streamAudio));
+        break;
+      case 'toast':
+        showToast(msg.payload.level, msg.payload.message);
+        break;
+      default:
+        break;
+    }
+  });
+
+  ws.addEventListener('close', () => {
+    if (els.wsPill) {
+      els.wsPill.textContent = 'Reconectando...';
+      els.wsPill.dataset.tone = 'warn';
+    }
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    reconnectTimer = setTimeout(connectWs, 2_000);
+  });
+}
+
+void initSinkSelectorOutsideObs();
+connectWs();

@@ -1,0 +1,11 @@
+node_modules
+dist
+.env
+*.db
+*.sqlite*
+*.tsbuildinfo
+coverage
+.vitest
+playwright-report
+test-results
+.DS_Store
