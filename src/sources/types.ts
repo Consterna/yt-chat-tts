@@ -4,6 +4,7 @@ export interface SourceCallbacks {
   onEvent: (event: ChatEvent) => void;
   onStatus: (status: SourceStatus) => void;
   onError?: (error: Error) => void;
+  onDuplicate?: (event: ChatEvent) => void;
 }
 
 export interface ChatSource {
@@ -15,13 +16,39 @@ export interface ChatSource {
 export type ParsedYouTubeTarget =
   | { kind: 'videoId'; videoId: string; normalized: string }
   | { kind: 'handle'; handle: string; liveUrl: string }
+  | { kind: 'channel'; channelId: string; liveUrl: string }
   | { kind: 'liveChatId'; liveChatId: string };
+
+export class FatalSourceError extends Error {
+  readonly isFatal = true;
+
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = 'FatalSourceError';
+  }
+}
+
+export function isFatalSourceError(err: unknown): boolean {
+  if (err instanceof FatalSourceError) {
+    return true;
+  }
+  if (
+    err &&
+    typeof err === 'object' &&
+    'isFatal' in err &&
+    (err as { isFatal: unknown }).isFatal === true
+  ) {
+    return true;
+  }
+  return false;
+}
 
 const VIDEO_ID_REGEX = /^[a-zA-Z0-9_-]{11}$/;
 const HANDLE_REGEX = /^@[a-zA-Z0-9._-]{3,50}$/;
+const CHANNEL_ID_REGEX = /^UC[a-zA-Z0-9_-]{10,}$/;
 
 /**
- * Normalizes a YouTube live stream input (11-char video ID, URL, or `@handle`).
+ * Normalizes a YouTube live stream input (11-char video ID, URL, channel ID, or `@handle`).
  */
 export function extractYouTubeTarget(rawInput: string): ParsedYouTubeTarget | null {
   const input = rawInput.trim();
@@ -42,6 +69,14 @@ export function extractYouTubeTarget(rawInput: string): ParsedYouTubeTarget | nu
       kind: 'handle',
       handle: input,
       liveUrl: `https://www.youtube.com/${input}/live`,
+    };
+  }
+
+  if (CHANNEL_ID_REGEX.test(input)) {
+    return {
+      kind: 'channel',
+      channelId: input,
+      liveUrl: `https://www.youtube.com/channel/${input}/live`,
     };
   }
 
@@ -88,6 +123,26 @@ export function extractYouTubeTarget(rawInput: string): ParsedYouTubeTarget | nu
   }
 
   const segments = parsed.pathname.split('/').filter(Boolean);
+  if (segments[0] === 'video' && segments[1]) {
+    if (VIDEO_ID_REGEX.test(segments[1])) {
+      return {
+        kind: 'videoId',
+        videoId: segments[1],
+        normalized: `https://www.youtube.com/watch?v=${segments[1]}`,
+      };
+    }
+  }
+
+  if (segments[0] === 'channel' && segments[1]) {
+    if (CHANNEL_ID_REGEX.test(segments[1])) {
+      return {
+        kind: 'channel',
+        channelId: segments[1],
+        liveUrl: `https://www.youtube.com/channel/${segments[1]}/live`,
+      };
+    }
+  }
+
   if (
     (segments[0] === 'live' || segments[0] === 'shorts' || segments[0] === 'embed') &&
     segments[1]
