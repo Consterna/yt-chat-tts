@@ -3,7 +3,12 @@ import type { ChatEvent, SourceMode, SourceStatus } from '../shared/schemas.js';
 import { GrpcOfficialSource } from './grpc-source.js';
 import { InnerTubeSource } from './innertube-source.js';
 import { MockChatSource } from './mock-source.js';
-import type { ChatSource, SourceCallbacks } from './types.js';
+import {
+  extractYouTubeTarget,
+  isFatalSourceError,
+  type ChatSource,
+  type SourceCallbacks,
+} from './types.js';
 
 export interface HybridSourceOptions {
   apiKey?: string;
@@ -11,6 +16,8 @@ export interface HybridSourceOptions {
   maxBackoffMs?: number;
   maxInnertubeFailures?: number;
   dedupCapacity?: number;
+  healthyResetMs?: number;
+  innertubeCooldownMs?: number;
   innertubeFactory?: () => ChatSource;
   grpcFactory?: (apiKey: string) => ChatSource;
   mockFactory?: () => ChatSource;
@@ -21,6 +28,8 @@ export class HybridChatSource {
   private readonly baseBackoffMs: number;
   private readonly maxBackoffMs: number;
   private readonly maxInnertubeFailures: number;
+  private readonly healthyResetMs: number;
+  private readonly innertubeCooldownMs: number;
   private readonly seenIds: BoundedIdSet;
   private readonly innertubeFactory: () => ChatSource;
   private readonly grpcFactory: (apiKey: string) => ChatSource;
@@ -28,11 +37,15 @@ export class HybridChatSource {
 
   private activeSource: ChatSource | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private healthyResetTimer: ReturnType<typeof setTimeout> | null = null;
+  private innertubeRecoveryTimer: ReturnType<typeof setTimeout> | null = null;
   private stopped = true;
   private currentTarget = '';
   private currentMode: SourceMode = 'auto';
   private callbacks: SourceCallbacks | null = null;
   private consecutiveFailures = 0;
+  private launchToken = 0;
+  private lastResolvedVideoId: string | null = null;
   private status: SourceStatus = {
     state: 'disconnected',
     activeProvider: null,
@@ -48,6 +61,8 @@ export class HybridChatSource {
     this.baseBackoffMs = options.baseBackoffMs ?? 2_000;
     this.maxBackoffMs = options.maxBackoffMs ?? 30_000;
     this.maxInnertubeFailures = options.maxInnertubeFailures ?? 2;
+    this.healthyResetMs = options.healthyResetMs ?? 15_000;
+    this.innertubeCooldownMs = options.innertubeCooldownMs ?? 300_000;
     this.seenIds = new BoundedIdSet(options.dedupCapacity ?? 2_000);
     this.innertubeFactory = options.innertubeFactory ?? (() => new InnerTubeSource());
     this.grpcFactory = options.grpcFactory ?? ((key) => new GrpcOfficialSource({ apiKey: key }));
@@ -55,7 +70,7 @@ export class HybridChatSource {
   }
 
   getStatus(): SourceStatus {
-    return { ...this.status };
+    return { ...this.status, reconnectAttempts: this.consecutiveFailures };
   }
 
   getSeenCount(): number {
@@ -69,6 +84,12 @@ export class HybridChatSource {
     this.currentMode = mode;
     this.callbacks = callbacks;
     this.consecutiveFailures = 0;
+    this.lastResolvedVideoId = null;
+
+    const parsed = extractYouTubeTarget(this.currentTarget);
+    if (parsed?.kind === 'videoId') {
+      this.lastResolvedVideoId = parsed.videoId;
+    }
 
     if (mode !== 'mock' && !this.currentTarget) {
       this.publishStatus({
@@ -83,17 +104,17 @@ export class HybridChatSource {
       return;
     }
 
-    const initialProvider = this.selectInitialProvider(mode);
+    const initialProvider = this.selectInitialProvider(mode, this.currentTarget);
     await this.launchProvider(initialProvider, false);
   }
 
   async stop(): Promise<void> {
     this.stopped = true;
+    this.launchToken += 1;
     this.clearReconnectTimer();
-    if (this.activeSource) {
-      await this.activeSource.stop();
-      this.activeSource = null;
-    }
+    this.clearHealthyResetTimer();
+    this.clearInnertubeRecoveryTimer();
+    await this.stopActiveSource();
     this.publishStatus({
       ...this.status,
       state: 'disconnected',
@@ -107,14 +128,32 @@ export class HybridChatSource {
     this.seenIds.clear();
   }
 
-  private selectInitialProvider(mode: SourceMode): 'innertube' | 'grpc' | 'mock' {
+  private selectInitialProvider(mode: SourceMode, target: string): 'innertube' | 'grpc' | 'mock' {
     if (mode === 'mock') {
       return 'mock';
     }
     if (mode === 'grpc') {
       return 'grpc';
     }
+    if (mode === 'auto') {
+      const parsed = extractYouTubeTarget(target);
+      if (parsed?.kind === 'liveChatId' && this.apiKey) {
+        return 'grpc';
+      }
+    }
     return 'innertube';
+  }
+
+  private async stopActiveSource(): Promise<void> {
+    if (this.activeSource) {
+      const src = this.activeSource;
+      this.activeSource = null;
+      try {
+        await src.stop();
+      } catch {
+        // Ignore teardown failures
+      }
+    }
   }
 
   private async launchProvider(
@@ -125,9 +164,17 @@ export class HybridChatSource {
       return;
     }
 
-    if (this.activeSource) {
-      await this.activeSource.stop();
-      this.activeSource = null;
+    const currentToken = ++this.launchToken;
+    await this.stopActiveSource();
+
+    if (this.stopped || currentToken !== this.launchToken) {
+      return;
+    }
+
+    if (this.currentMode === 'auto' && provider === 'grpc') {
+      this.scheduleInnertubeRecovery();
+    } else {
+      this.clearInnertubeRecoveryTimer();
     }
 
     let source: ChatSource;
@@ -139,7 +186,7 @@ export class HybridChatSource {
           state: 'error',
           activeProvider: null,
           target: this.currentTarget,
-          resolvedVideoId: this.status.resolvedVideoId,
+          resolvedVideoId: this.status.resolvedVideoId ?? this.lastResolvedVideoId,
           message: 'gRPC oficial requiere configurar YOUTUBE_API_KEY',
           reconnectAttempts: this.consecutiveFailures,
           quotaUnitsUsed: this.status.quotaUnitsUsed,
@@ -153,27 +200,52 @@ export class HybridChatSource {
 
     this.activeSource = source;
     const sessionCallbacks = this.callbacks;
+    const targetToPass =
+      provider === 'grpc' ? (this.lastResolvedVideoId ?? this.currentTarget) : this.currentTarget;
 
     try {
-      await source.start(this.currentTarget, {
+      await source.start(targetToPass, {
         onEvent: (event: ChatEvent) => {
-          if (this.stopped) {
+          if (this.stopped || currentToken !== this.launchToken) {
             return;
           }
           if (!this.seenIds.add(event.id)) {
+            sessionCallbacks.onDuplicate?.(event);
             return;
           }
+          this.consecutiveFailures = 0;
+          this.status.reconnectAttempts = 0;
+          this.clearHealthyResetTimer();
           sessionCallbacks.onEvent(event);
         },
         onStatus: (nextStatus: SourceStatus) => {
-          if (this.stopped) {
+          if (this.stopped || currentToken !== this.launchToken) {
             return;
           }
-          if (nextStatus.state === 'connected') {
-            this.consecutiveFailures = 0;
+          if (nextStatus.resolvedVideoId) {
+            this.lastResolvedVideoId = nextStatus.resolvedVideoId;
           }
+
+          if (nextStatus.state === 'connected') {
+            this.clearHealthyResetTimer();
+            const timer = setTimeout(() => {
+              this.consecutiveFailures = 0;
+              this.healthyResetTimer = null;
+              this.status.reconnectAttempts = 0;
+              this.callbacks?.onStatus({ ...this.status });
+            }, this.healthyResetMs);
+            if (typeof timer.unref === 'function') {
+              timer.unref();
+            }
+            this.healthyResetTimer = timer;
+          } else {
+            this.clearHealthyResetTimer();
+          }
+
           this.publishStatus({
             ...nextStatus,
+            resolvedVideoId:
+              nextStatus.resolvedVideoId ?? this.lastResolvedVideoId ?? this.status.resolvedVideoId,
             state:
               isFallbackTransition && nextStatus.state === 'connecting'
                 ? 'fallback'
@@ -182,16 +254,22 @@ export class HybridChatSource {
           });
         },
         onError: (err: Error) => {
-          if (this.stopped) {
+          if (this.stopped || currentToken !== this.launchToken) {
             return;
           }
-          void this.handleFailure(provider, err);
+          void this.handleFailure(provider, err, currentToken);
+        },
+        onDuplicate: (event: ChatEvent) => {
+          if (this.stopped || currentToken !== this.launchToken) {
+            return;
+          }
+          sessionCallbacks.onDuplicate?.(event);
         },
       });
     } catch (err) {
-      if (!this.stopped) {
+      if (!this.stopped && currentToken === this.launchToken) {
         const normalized = err instanceof Error ? err : new Error(String(err));
-        await this.handleFailure(provider, normalized);
+        await this.handleFailure(provider, normalized, currentToken);
       }
     }
   }
@@ -199,19 +277,47 @@ export class HybridChatSource {
   private async handleFailure(
     failedProvider: 'innertube' | 'grpc' | 'mock',
     err: Error,
+    token: number,
   ): Promise<void> {
-    if (this.stopped) {
+    if (this.stopped || token !== this.launchToken) {
       return;
     }
 
+    this.clearHealthyResetTimer();
     this.consecutiveFailures += 1;
+    this.status.reconnectAttempts = this.consecutiveFailures;
     this.callbacks?.onError?.(err);
+
+    await this.stopActiveSource();
+    if (this.stopped || token !== this.launchToken) {
+      return;
+    }
+
+    const isFatal = isFatalSourceError(err);
+    const parsedTarget = extractYouTubeTarget(this.currentTarget);
+    const isLiveChatIdAutoFallback =
+      isFatal &&
+      this.currentMode === 'auto' &&
+      failedProvider === 'innertube' &&
+      Boolean(this.apiKey) &&
+      parsedTarget?.kind === 'liveChatId';
+
+    if (isFatal && !isLiveChatIdAutoFallback) {
+      this.publishStatus({
+        ...this.status,
+        state: 'error',
+        activeProvider: failedProvider,
+        message: err.message,
+        reconnectAttempts: this.consecutiveFailures,
+      });
+      return;
+    }
 
     const canFallbackToGrpc =
       this.currentMode === 'auto' &&
       failedProvider === 'innertube' &&
       Boolean(this.apiKey) &&
-      this.consecutiveFailures >= this.maxInnertubeFailures;
+      (this.consecutiveFailures >= this.maxInnertubeFailures || isLiveChatIdAutoFallback);
 
     if (canFallbackToGrpc) {
       this.publishStatus({
@@ -245,16 +351,59 @@ export class HybridChatSource {
     isFallback: boolean,
   ): void {
     this.clearReconnectTimer();
-    this.reconnectTimer = setTimeout(() => {
+    const timer = setTimeout(() => {
       this.reconnectTimer = null;
       void this.launchProvider(provider, isFallback);
     }, delayMs);
+    if (typeof timer.unref === 'function') {
+      timer.unref();
+    }
+    this.reconnectTimer = timer;
+  }
+
+  private scheduleInnertubeRecovery(): void {
+    this.clearInnertubeRecoveryTimer();
+    const timer = setTimeout(async () => {
+      this.innertubeRecoveryTimer = null;
+      if (this.stopped || this.currentMode !== 'auto') {
+        return;
+      }
+      const parsed = extractYouTubeTarget(this.currentTarget);
+      if (parsed?.kind === 'liveChatId') {
+        return;
+      }
+      this.publishStatus({
+        ...this.status,
+        state: 'connecting',
+        activeProvider: 'innertube',
+        message: 'Período de enfriamiento gRPC cumplido. Reintentando InnerTube...',
+      });
+      await this.launchProvider('innertube', false);
+    }, this.innertubeCooldownMs);
+    if (typeof timer.unref === 'function') {
+      timer.unref();
+    }
+    this.innertubeRecoveryTimer = timer;
   }
 
   private clearReconnectTimer(): void {
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
+    }
+  }
+
+  private clearHealthyResetTimer(): void {
+    if (this.healthyResetTimer !== null) {
+      clearTimeout(this.healthyResetTimer);
+      this.healthyResetTimer = null;
+    }
+  }
+
+  private clearInnertubeRecoveryTimer(): void {
+    if (this.innertubeRecoveryTimer !== null) {
+      clearTimeout(this.innertubeRecoveryTimer);
+      this.innertubeRecoveryTimer = null;
     }
   }
 

@@ -1,18 +1,94 @@
-import { Helpers, Innertube, YTNodes, type Misc, type YT } from 'youtubei.js';
+import type { Helpers, Innertube, Misc, YT, YTNodes as YTNodesType } from 'youtubei.js';
 import type { ChatEvent } from '../shared/schemas.js';
 import {
   computePriority,
   extractYouTubeTarget,
+  FatalSourceError,
   type ChatSource,
   type SourceCallbacks,
 } from './types.js';
 
-function isMemberAuthor(author: Misc.Author): boolean {
+type YoutubeiModule = typeof import('youtubei.js');
+let cachedYoutubeiPromise: Promise<YoutubeiModule> | null = null;
+
+export function loadYoutubei(): Promise<YoutubeiModule> {
+  if (!cachedYoutubeiPromise) {
+    cachedYoutubeiPromise = import('youtubei.js').catch((err) => {
+      cachedYoutubeiPromise = null;
+      throw err;
+    });
+  }
+  return cachedYoutubeiPromise;
+}
+
+export function resetYoutubeiCache(): void {
+  cachedYoutubeiPromise = null;
+}
+
+function cleanNA(val: unknown, fallback = ''): string {
+  if (typeof val !== 'string') {
+    return fallback;
+  }
+  const trimmed = val.trim();
+  if (!trimmed || trimmed === 'N/A') {
+    return fallback;
+  }
+  return trimmed;
+}
+
+export function extractSafeText(textNode: unknown): string {
+  if (!textNode) {
+    return '';
+  }
+  if (typeof textNode === 'string') {
+    return textNode.trim() === 'N/A' ? '' : textNode;
+  }
+  const obj = textNode as {
+    runs?: Array<{
+      text?: string;
+      emoji?: {
+        is_custom?: boolean;
+        isCustomEmoji?: boolean;
+      };
+      is_custom?: boolean;
+      isCustomEmoji?: boolean;
+    }>;
+    text?: string;
+  };
+
+  if (Array.isArray(obj.runs) && obj.runs.length > 0) {
+    let result = '';
+    for (const run of obj.runs) {
+      const emoji = run.emoji;
+      const isCustom = Boolean(
+        emoji?.is_custom || emoji?.isCustomEmoji || run.is_custom || run.isCustomEmoji,
+      );
+      if (!isCustom) {
+        result += run.text ?? '';
+      }
+    }
+    return result;
+  }
+
+  if (typeof obj.text === 'string') {
+    return obj.text.trim() === 'N/A' ? '' : obj.text;
+  }
+
+  return '';
+}
+
+function isMemberAuthor(author: Misc.Author | undefined): boolean {
+  if (!author) {
+    return false;
+  }
   if (author.is_public_subscriber) {
     return true;
   }
+  if (!Array.isArray(author.badges)) {
+    return false;
+  }
   for (const badge of author.badges) {
-    if (badge.type === 'LiveChatAuthorBadge') {
+    if (badge && (badge as { type?: string }).type === 'LiveChatAuthorBadge') {
       const candidate = badge as {
         custom_thumbnail?: unknown[];
         tooltip?: string;
@@ -42,19 +118,40 @@ function toIsoTimestamp(usec: string | number | undefined, fallbackMs: number): 
   return new Date(fallbackMs).toISOString();
 }
 
+export interface InnerTubeSourceOptions {
+  backlogGraceMs?: number;
+  youtubeiLoader?: () => Promise<YoutubeiModule>;
+  innertubeClient?: Innertube;
+}
+
 export class InnerTubeSource implements ChatSource {
   readonly name = 'innertube' as const;
+  private readonly backlogGraceMs: number;
+  private readonly youtubeiLoader?: () => Promise<YoutubeiModule>;
+  private readonly injectedClient?: Innertube;
+
   private innertube: Innertube | null = null;
   private liveChat: YT.LiveChat | null = null;
   private stopped = false;
+  private generation = 0;
+  private connectionStartedAtMs = 0;
+  private ytNodes: typeof YTNodesType | null = null;
+
+  constructor(options: InnerTubeSourceOptions = {}) {
+    this.backlogGraceMs = options.backlogGraceMs ?? 10_000;
+    this.youtubeiLoader = options.youtubeiLoader;
+    this.injectedClient = options.innertubeClient;
+  }
 
   async start(target: string, callbacks: SourceCallbacks): Promise<void> {
     await this.stop();
+    const currentGen = ++this.generation;
     this.stopped = false;
+    this.connectionStartedAtMs = Date.now();
 
     const parsed = extractYouTubeTarget(target);
     if (!parsed || parsed.kind === 'liveChatId') {
-      throw new Error(`Invalid YouTube target for InnerTube: "${target}"`);
+      throw new FatalSourceError(`Objetivo YouTube inválido para InnerTube: "${target}"`);
     }
 
     callbacks.onStatus({
@@ -67,11 +164,20 @@ export class InnerTubeSource implements ChatSource {
       quotaUnitsUsed: 0,
     });
 
-    const yt = await Innertube.create({
-      retrieve_player: false,
-      enable_session_cache: false,
-    });
-    if (this.stopped) {
+    const ytModule = this.youtubeiLoader ? await this.youtubeiLoader() : await loadYoutubei();
+    if (this.stopped || this.generation !== currentGen) {
+      return;
+    }
+
+    this.ytNodes = ytModule.YTNodes;
+
+    const yt =
+      this.injectedClient ??
+      (await ytModule.Innertube.create({
+        retrieve_player: false,
+        enable_session_cache: false,
+      }));
+    if (this.stopped || this.generation !== currentGen) {
       return;
     }
     this.innertube = yt;
@@ -80,24 +186,44 @@ export class InnerTubeSource implements ChatSource {
     if (parsed.kind === 'videoId') {
       videoId = parsed.videoId;
     } else {
-      const resolved = await yt.resolveURL(parsed.liveUrl);
-      const maybeId = resolved.payload?.videoId;
+      const resolved = (await yt.resolveURL(parsed.liveUrl)) as {
+        payload?: { videoId?: string };
+        endpoint?: { payload?: { videoId?: string } };
+      };
+      if (this.stopped || this.generation !== currentGen) {
+        return;
+      }
+      const maybeId = resolved?.payload?.videoId ?? resolved?.endpoint?.payload?.videoId;
       if (typeof maybeId !== 'string' || !maybeId) {
-        throw new Error(`No se encontró transmisión en vivo para ${parsed.handle}`);
+        const targetDesc = parsed.kind === 'handle' ? parsed.handle : parsed.channelId;
+        throw new Error(`No se encontró transmisión en vivo para ${targetDesc}`);
       }
       videoId = maybeId;
+
+      callbacks.onStatus({
+        state: 'connecting',
+        activeProvider: 'innertube',
+        target,
+        resolvedVideoId: videoId,
+        message: 'Conectando al chat en vivo...',
+        reconnectAttempts: 0,
+        quotaUnitsUsed: 0,
+      });
     }
 
-    const info = await yt.getBasicInfo(videoId);
-    if (this.stopped) {
+    const info = await yt.getInfo(videoId);
+    if (this.stopped || this.generation !== currentGen) {
       return;
     }
 
-    const chat = info.getLiveChat();
+    const chat = info.getLiveChat?.();
+    if (!chat) {
+      throw new Error(`No se encontró chat en vivo para el video ${videoId}`);
+    }
     this.liveChat = chat;
 
     chat.on('start', () => {
-      if (this.stopped) {
+      if (this.stopped || this.generation !== currentGen) {
         return;
       }
       callbacks.onStatus({
@@ -111,18 +237,26 @@ export class InnerTubeSource implements ChatSource {
       });
     });
 
-    chat.on('chat-update', (action) => {
-      if (this.stopped) {
+    chat.on('chat-update', (action: Helpers.YTNode) => {
+      if (this.stopped || this.generation !== currentGen || !this.ytNodes) {
         return;
       }
-      const event = this.mapActionToEvent(action);
-      if (event) {
-        callbacks.onEvent(event);
+      const event = this.mapActionToEvent(action, this.ytNodes);
+      if (!event) {
+        return;
       }
+
+      const publishedMs = Date.parse(event.publishedAt);
+      const cutoffMs = this.connectionStartedAtMs - this.backlogGraceMs;
+      if (Number.isFinite(publishedMs) && publishedMs < cutoffMs) {
+        return;
+      }
+
+      callbacks.onEvent(event);
     });
 
     chat.on('error', (err: unknown) => {
-      if (this.stopped) {
+      if (this.stopped || this.generation !== currentGen) {
         return;
       }
       const normalized = err instanceof Error ? err : new Error(String(err));
@@ -130,7 +264,7 @@ export class InnerTubeSource implements ChatSource {
     });
 
     chat.on('end', () => {
-      if (this.stopped) {
+      if (this.stopped || this.generation !== currentGen) {
         return;
       }
       callbacks.onError?.(new Error('La conexión de InnerTube finalizó'));
@@ -141,6 +275,7 @@ export class InnerTubeSource implements ChatSource {
 
   async stop(): Promise<void> {
     this.stopped = true;
+    this.generation += 1;
     if (this.liveChat) {
       try {
         this.liveChat.removeAllListeners();
@@ -153,8 +288,8 @@ export class InnerTubeSource implements ChatSource {
     this.innertube = null;
   }
 
-  private mapActionToEvent(action: Helpers.YTNode): ChatEvent | null {
-    if (!action.is(YTNodes.AddChatItemAction)) {
+  private mapActionToEvent(action: Helpers.YTNode, ytNodes: typeof YTNodesType): ChatEvent | null {
+    if (!action.is(ytNodes.AddChatItemAction)) {
       return null;
     }
     const item = action.item;
@@ -162,89 +297,104 @@ export class InnerTubeSource implements ChatSource {
       return null;
     }
 
-    if (item.is(YTNodes.LiveChatTextMessage)) {
-      const isOwner = Boolean(item.author.is_creator);
-      const isModerator = Boolean(item.author.is_moderator);
+    if (item.is(ytNodes.LiveChatTextMessage)) {
+      const text = extractSafeText(item.message).trim();
+      if (!text) {
+        return null;
+      }
+      const isOwner = Boolean(item.author?.is_creator);
+      const isModerator = Boolean(item.author?.is_moderator);
       const isMember = isMemberAuthor(item.author);
       return {
         id: item.id,
         source: 'innertube',
         kind: 'text',
         priority: computePriority({ isSuperChat: false, isMember }),
-        authorId: item.author.id,
-        authorName: item.author.name || 'Usuario',
+        authorId: item.author?.id ?? '',
+        authorName: cleanNA(item.author?.name, 'Usuario'),
         isOwner,
         isModerator,
         isMember,
-        isVerified: Boolean(item.author.is_verified),
-        text: item.message.toString(),
+        isVerified: Boolean(item.author?.is_verified),
+        text,
         publishedAt: toIsoTimestamp(item.timestamp_usec, item.timestamp),
       };
     }
 
-    if (item.is(YTNodes.LiveChatPaidMessage)) {
+    if (item.is(ytNodes.LiveChatPaidMessage)) {
+      const isOwner = Boolean(item.author?.is_creator);
+      const isModerator = Boolean(item.author?.is_moderator);
+      const isMember = isMemberAuthor(item.author);
+      const text = extractSafeText(item.message).trim() || 'Super Chat';
+      const amountDisplay = cleanNA(item.purchase_amount) || undefined;
       return {
         id: item.id,
         source: 'innertube',
         kind: 'superchat',
         priority: 'superchat',
-        authorId: item.author.id,
-        authorName: item.author.name || 'Usuario',
-        isOwner: Boolean(item.author.is_creator),
-        isModerator: Boolean(item.author.is_moderator),
-        isMember: isMemberAuthor(item.author),
-        isVerified: Boolean(item.author.is_verified),
-        text: item.message.toString(),
-        amountDisplay: item.purchase_amount,
+        authorId: item.author?.id ?? '',
+        authorName: cleanNA(item.author?.name, 'Usuario'),
+        isOwner,
+        isModerator,
+        isMember,
+        isVerified: Boolean(item.author?.is_verified),
+        text,
+        amountDisplay,
         publishedAt: toIsoTimestamp(item.timestamp_usec, item.timestamp),
       };
     }
 
-    if (item.is(YTNodes.LiveChatPaidSticker)) {
+    if (item.is(ytNodes.LiveChatPaidSticker)) {
+      const isOwner = Boolean(item.author?.is_creator);
+      const isModerator = Boolean(item.author?.is_moderator);
+      const isMember = isMemberAuthor(item.author);
+      const amountDisplay = cleanNA(item.purchase_amount) || undefined;
       return {
         id: item.id,
         source: 'innertube',
         kind: 'supersticker',
         priority: 'superchat',
-        authorId: item.author.id,
-        authorName: item.author.name || 'Usuario',
-        isOwner: Boolean(item.author.is_creator),
-        isModerator: Boolean(item.author.is_moderator),
-        isMember: isMemberAuthor(item.author),
-        isVerified: Boolean(item.author.is_verified),
-        text: item.sticker_accessibility_label || 'Super Sticker',
-        amountDisplay: item.purchase_amount,
+        authorId: item.author?.id ?? '',
+        authorName: cleanNA(item.author?.name, 'Usuario'),
+        isOwner,
+        isModerator,
+        isMember,
+        isVerified: Boolean(item.author?.is_verified),
+        text: cleanNA(item.sticker_accessibility_label, 'Super Sticker'),
+        amountDisplay,
         publishedAt: toIsoTimestamp(item.timestamp_usec, item.timestamp),
       };
     }
 
-    if (item.is(YTNodes.LiveChatMembershipItem)) {
-      const body = item.message?.toString() || item.header_subtext?.toString() || 'Nuevo miembro';
+    if (item.is(ytNodes.LiveChatMembershipItem)) {
+      const msgText = extractSafeText(item.message).trim();
+      const subText = extractSafeText(item.header_subtext).trim();
+      const body = msgText || subText || 'Nuevo miembro';
       return {
         id: item.id,
         source: 'innertube',
         kind: 'membership',
         priority: 'member',
-        authorId: item.author.id,
-        authorName: item.author.name || 'Miembro',
-        isOwner: Boolean(item.author.is_creator),
-        isModerator: Boolean(item.author.is_moderator),
+        authorId: item.author?.id ?? '',
+        authorName: cleanNA(item.author?.name, 'Miembro'),
+        isOwner: Boolean(item.author?.is_creator),
+        isModerator: Boolean(item.author?.is_moderator),
         isMember: true,
-        isVerified: Boolean(item.author.is_verified),
+        isVerified: Boolean(item.author?.is_verified),
         text: body,
         publishedAt: toIsoTimestamp(item.timestamp_usec, item.timestamp),
       };
     }
 
-    if (item.is(YTNodes.LiveChatSponsorshipsGiftPurchaseAnnouncement)) {
-      const headerText = item.header?.primary_text?.toString() || 'Regaló membresías';
-      const authorName = item.header?.author_name?.toString() || 'Suscriptor';
+    if (item.is(ytNodes.LiveChatSponsorshipsGiftPurchaseAnnouncement)) {
+      const headerText = extractSafeText(item.header?.primary_text).trim() || 'Regaló membresías';
+      const authorName = cleanNA(extractSafeText(item.header?.author_name), 'Suscriptor');
       return {
         id: item.id,
         source: 'innertube',
         kind: 'gift_membership',
         priority: 'member',
-        authorId: item.author_external_channel_id || '',
+        authorId: item.author_external_channel_id ?? '',
         authorName,
         isOwner: false,
         isModerator: false,

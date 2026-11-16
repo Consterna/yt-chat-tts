@@ -1,14 +1,43 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import * as grpc from '@grpc/grpc-js';
-import * as protoLoader from '@grpc/proto-loader';
+import type * as grpcType from '@grpc/grpc-js';
+import type * as protoLoaderType from '@grpc/proto-loader';
 import type { ChatEvent, ChatMessageKind } from '../shared/schemas.js';
 import {
   computePriority,
   extractYouTubeTarget,
+  FatalSourceError,
   type ChatSource,
   type SourceCallbacks,
 } from './types.js';
+
+let grpcModulePromise: Promise<typeof grpcType> | null = null;
+let protoLoaderModulePromise: Promise<typeof protoLoaderType> | null = null;
+
+export function loadGrpc(): Promise<typeof grpcType> {
+  if (!grpcModulePromise) {
+    grpcModulePromise = import('@grpc/grpc-js').catch((err) => {
+      grpcModulePromise = null;
+      throw err;
+    });
+  }
+  return grpcModulePromise;
+}
+
+export function loadProtoLoader(): Promise<typeof protoLoaderType> {
+  if (!protoLoaderModulePromise) {
+    protoLoaderModulePromise = import('@grpc/proto-loader').catch((err) => {
+      protoLoaderModulePromise = null;
+      throw err;
+    });
+  }
+  return protoLoaderModulePromise;
+}
+
+export function resetGrpcModulesCache(): void {
+  grpcModulePromise = null;
+  protoLoaderModulePromise = null;
+}
 
 export interface GrpcProtoAuthorDetails {
   channel_id?: string;
@@ -64,6 +93,7 @@ export interface GrpcStreamListRequest {
 
 export interface GrpcReadableStream {
   on(event: 'data', listener: (response: GrpcStreamListResponse) => void): this;
+  on(event: 'metadata', listener: (metadata: unknown) => void): this;
   on(event: 'error', listener: (error: Error) => void): this;
   on(event: 'end', listener: () => void): this;
   cancel(): void;
@@ -71,7 +101,7 @@ export interface GrpcReadableStream {
 }
 
 export interface GrpcChatClient {
-  StreamList(request: GrpcStreamListRequest, metadata: grpc.Metadata): GrpcReadableStream;
+  StreamList(request: GrpcStreamListRequest, metadata: unknown): GrpcReadableStream;
   close(): void;
 }
 
@@ -80,8 +110,57 @@ export interface GrpcSourceOptions {
   endpoint?: string;
   protoPath?: string;
   hl?: string;
+  backlogGraceMs?: number;
   fetchFn?: typeof fetch;
   clientFactory?: (endpoint: string) => Promise<GrpcChatClient>;
+}
+
+export type GrpcServiceCtor = new (
+  address: string,
+  creds: grpcType.ChannelCredentials,
+) => GrpcChatClient;
+
+const protoServiceCache = new Map<string, Promise<GrpcServiceCtor>>();
+
+export function getProtoServiceCtor(protoPath: string): Promise<GrpcServiceCtor> {
+  const resolvedPath = path.resolve(protoPath);
+  let cached = protoServiceCache.get(resolvedPath);
+  if (!cached) {
+    cached = (async () => {
+      const [grpc, protoLoader] = await Promise.all([loadGrpc(), loadProtoLoader()]);
+      const packageDef = await protoLoader.load(resolvedPath, {
+        keepCase: true,
+        longs: String,
+        enums: String,
+        defaults: true,
+        oneofs: true,
+      });
+      const loaded = grpc.loadPackageDefinition(packageDef) as unknown as {
+        youtube?: {
+          api?: {
+            v3?: {
+              V3DataLiveChatMessageService?: GrpcServiceCtor;
+            };
+          };
+        };
+      };
+
+      const ServiceCtor = loaded.youtube?.api?.v3?.V3DataLiveChatMessageService;
+      if (!ServiceCtor) {
+        throw new Error('Failed to load youtube.api.v3.V3DataLiveChatMessageService from proto');
+      }
+      return ServiceCtor;
+    })().catch((err) => {
+      protoServiceCache.delete(resolvedPath);
+      throw err;
+    });
+    protoServiceCache.set(resolvedPath, cached);
+  }
+  return cached;
+}
+
+export function resetProtoServiceCache(): void {
+  protoServiceCache.clear();
 }
 
 const DEFAULT_ENDPOINT = 'youtube.googleapis.com:443';
@@ -89,31 +168,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_PROTO_PATH = path.resolve(__dirname, '../../proto/stream_list.proto');
 
 async function createDefaultClient(endpoint: string, protoPath: string): Promise<GrpcChatClient> {
-  const packageDef = await protoLoader.load(protoPath, {
-    keepCase: true,
-    longs: String,
-    enums: String,
-    defaults: true,
-    oneofs: true,
-  });
-  const loaded = grpc.loadPackageDefinition(packageDef) as unknown as {
-    youtube?: {
-      api?: {
-        v3?: {
-          V3DataLiveChatMessageService?: new (
-            address: string,
-            creds: grpc.ChannelCredentials,
-          ) => GrpcChatClient;
-        };
-      };
-    };
-  };
-
-  const ServiceCtor = loaded.youtube?.api?.v3?.V3DataLiveChatMessageService;
-  if (!ServiceCtor) {
-    throw new Error('Failed to load youtube.api.v3.V3DataLiveChatMessageService from proto');
-  }
-
+  const [grpc, ServiceCtor] = await Promise.all([loadGrpc(), getProtoServiceCtor(protoPath)]);
   return new ServiceCtor(endpoint, grpc.credentials.createSsl());
 }
 
@@ -123,12 +178,14 @@ export class GrpcOfficialSource implements ChatSource {
   private readonly endpoint: string;
   private readonly protoPath: string;
   private readonly hl: string;
+  private readonly backlogGraceMs: number;
   private readonly fetchFn: typeof fetch;
   private readonly clientFactory?: (endpoint: string) => Promise<GrpcChatClient>;
 
   private client: GrpcChatClient | null = null;
   private stream: GrpcReadableStream | null = null;
   private stopped = false;
+  private generation = 0;
   private nextPageToken: string | undefined;
   private quotaUnitsUsed = 0;
 
@@ -137,6 +194,7 @@ export class GrpcOfficialSource implements ChatSource {
     this.endpoint = options.endpoint ?? DEFAULT_ENDPOINT;
     this.protoPath = options.protoPath ?? DEFAULT_PROTO_PATH;
     this.hl = options.hl ?? 'es';
+    this.backlogGraceMs = options.backlogGraceMs ?? 10_000;
     this.fetchFn = options.fetchFn ?? fetch;
     this.clientFactory = options.clientFactory;
   }
@@ -151,15 +209,17 @@ export class GrpcOfficialSource implements ChatSource {
 
   async start(target: string, callbacks: SourceCallbacks): Promise<void> {
     await this.stop();
+    const currentGen = ++this.generation;
     this.stopped = false;
+    const connectionStartedAtMs = Date.now();
 
     if (!this.apiKey) {
-      throw new Error('YOUTUBE_API_KEY es requerida para el respaldo gRPC oficial');
+      throw new FatalSourceError('YOUTUBE_API_KEY es requerida para el respaldo gRPC oficial');
     }
 
     const parsed = extractYouTubeTarget(target);
     if (!parsed) {
-      throw new Error(`Objetivo YouTube inválido para gRPC: "${target}"`);
+      throw new FatalSourceError(`Objetivo YouTube inválido para gRPC: "${target}"`);
     }
 
     let resolvedVideoId: string | null = null;
@@ -180,27 +240,33 @@ export class GrpcOfficialSource implements ChatSource {
       });
       liveChatId = await this.fetchLiveChatIdByVideoId(parsed.videoId);
     } else {
-      throw new Error(
-        'gRPC oficial requiere Video ID o URL con v=... (no soporta @handle directo sin resolver)',
+      throw new FatalSourceError(
+        `gRPC oficial requiere Video ID o URL con v=... (no soporta ${parsed.kind} directo sin resolver)`,
       );
     }
 
-    if (this.stopped) {
+    if (this.stopped || this.generation !== currentGen) {
       return;
     }
 
     const client = this.clientFactory
       ? await this.clientFactory(this.endpoint)
       : await createDefaultClient(this.endpoint, this.protoPath);
-    if (this.stopped) {
+    if (this.stopped || this.generation !== currentGen) {
       client.close();
       return;
     }
     this.client = client;
 
+    const grpc = await loadGrpc();
+    if (this.stopped || this.generation !== currentGen) {
+      return;
+    }
+
     const metadata = new grpc.Metadata();
     metadata.add('x-goog-api-key', this.apiKey);
 
+    const hadInitialPageToken = Boolean(this.nextPageToken);
     const request: GrpcStreamListRequest = {
       live_chat_id: liveChatId,
       part: ['id', 'snippet', 'authorDetails'],
@@ -214,26 +280,62 @@ export class GrpcOfficialSource implements ChatSource {
     this.stream = stream;
 
     callbacks.onStatus({
-      state: 'connected',
+      state: 'connecting',
       activeProvider: 'grpc',
       target,
       resolvedVideoId,
-      message: `Conectado vía gRPC oficial (${this.quotaUnitsUsed} unidades de cuota usadas)`,
+      message: 'Abriendo stream gRPC oficial...',
       reconnectAttempts: 0,
       quotaUnitsUsed: this.quotaUnitsUsed,
     });
 
-    stream.on('data', (response: GrpcStreamListResponse) => {
-      if (this.stopped) {
+    let hasConnected = false;
+    const markConnected = () => {
+      if (hasConnected || this.stopped || this.generation !== currentGen) {
         return;
       }
+      hasConnected = true;
+      callbacks.onStatus({
+        state: 'connected',
+        activeProvider: 'grpc',
+        target,
+        resolvedVideoId,
+        message: `Conectado vía gRPC oficial (${this.quotaUnitsUsed} unidades de cuota usadas)`,
+        reconnectAttempts: 0,
+        quotaUnitsUsed: this.quotaUnitsUsed,
+      });
+    };
+
+    stream.on('metadata', () => {
+      markConnected();
+    });
+
+    let isFirstResponse = true;
+
+    stream.on('data', (response: GrpcStreamListResponse) => {
+      if (this.stopped || this.generation !== currentGen) {
+        return;
+      }
+
+      markConnected();
 
       if (response.next_page_token) {
         this.nextPageToken = response.next_page_token;
       }
 
+      const shouldFilterBacklog = isFirstResponse && !hadInitialPageToken;
+      isFirstResponse = false;
+      const cutoffMs = connectionStartedAtMs - this.backlogGraceMs;
+
       if (Array.isArray(response.items)) {
         for (const item of response.items) {
+          if (shouldFilterBacklog && item.snippet?.published_at) {
+            const publishedMs = Date.parse(item.snippet.published_at);
+            if (Number.isFinite(publishedMs) && publishedMs < cutoffMs) {
+              continue;
+            }
+          }
+
           const event = this.mapProtoMessage(item);
           if (event) {
             callbacks.onEvent(event);
@@ -255,14 +357,27 @@ export class GrpcOfficialSource implements ChatSource {
     });
 
     stream.on('error', (err: Error) => {
-      if (this.stopped) {
+      if (this.stopped || this.generation !== currentGen) {
         return;
       }
+
+      const grpcFatalCodes = new Set([3, 5, 7, 8, 16, '3', '5', '7', '8', '16']);
+      const errCode = (err as { code?: unknown })?.code;
+      const isGrpcFatal = errCode !== undefined && grpcFatalCodes.has(errCode as number);
+      if (isGrpcFatal) {
+        const fatal = new FatalSourceError(
+          `Error fatal gRPC (${String(errCode)}): ${err.message}`,
+          { cause: err },
+        );
+        callbacks.onError?.(fatal);
+        return;
+      }
+
       callbacks.onError?.(err);
     });
 
     stream.on('end', () => {
-      if (this.stopped) {
+      if (this.stopped || this.generation !== currentGen) {
         return;
       }
       callbacks.onError?.(new Error('El stream gRPC oficial terminó inesperadamente'));
@@ -271,6 +386,7 @@ export class GrpcOfficialSource implements ChatSource {
 
   async stop(): Promise<void> {
     this.stopped = true;
+    this.generation += 1;
     if (this.stream) {
       try {
         this.stream.removeAllListeners();
@@ -299,7 +415,11 @@ export class GrpcOfficialSource implements ChatSource {
 
     const res = await this.fetchFn(url);
     if (!res.ok) {
-      throw new Error(`Error YouTube videos.list (${res.status}) al buscar activeLiveChatId`);
+      const msg = `Error YouTube videos.list (${res.status}) al buscar activeLiveChatId`;
+      if (res.status === 400 || res.status === 401 || res.status === 403 || res.status === 404) {
+        throw new FatalSourceError(msg);
+      }
+      throw new Error(msg);
     }
 
     const body = (await res.json()) as {
@@ -307,7 +427,7 @@ export class GrpcOfficialSource implements ChatSource {
     };
     const activeLiveChatId = body.items?.[0]?.liveStreamingDetails?.activeLiveChatId;
     if (!activeLiveChatId) {
-      throw new Error(`El video ${videoId} no tiene un activeLiveChatId activo`);
+      throw new FatalSourceError(`El video ${videoId} no tiene un activeLiveChatId activo`);
     }
     return activeLiveChatId;
   }
