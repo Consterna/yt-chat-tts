@@ -1,13 +1,19 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { AppConfigSchema, ConfigPatchSchema, type AppConfig, type ConfigPatch } from './schemas.js';
+import {
+  AppConfigSchema,
+  ConfigPatchSchema,
+  type AppConfig,
+  type ConfigPatch,
+  type DeepPartial,
+} from './schemas.js';
 
 const CONFIG_KEY = 'app_config';
 
 export interface ConfigStoreOptions {
   dbPath: string;
-  envDefaults?: Partial<AppConfig>;
+  envDefaults?: DeepPartial<AppConfig>;
 }
 
 /**
@@ -52,12 +58,29 @@ export class ConfigStore {
   updateConfig(patch: ConfigPatch): AppConfig {
     const validatedPatch = ConfigPatchSchema.parse(patch);
     const current = this.getConfig();
+
+    let nextObs = current.obs;
+    if (validatedPatch.obs) {
+      const { clearPassword, password, ...restObs } = validatedPatch.obs;
+      let nextPassword = current.obs.password;
+      if (clearPassword === true) {
+        nextPassword = '';
+      } else if (typeof password === 'string' && password.length > 0) {
+        nextPassword = password;
+      }
+      nextObs = {
+        ...current.obs,
+        ...restObs,
+        password: nextPassword,
+      };
+    }
+
     const merged = AppConfigSchema.parse({
       target: validatedPatch.target ?? current.target,
       sourceMode: validatedPatch.sourceMode ?? current.sourceMode,
       tts: { ...current.tts, ...validatedPatch.tts },
       filters: { ...current.filters, ...validatedPatch.filters },
-      obs: { ...current.obs, ...validatedPatch.obs },
+      obs: nextObs,
     });
     this.writeRawConfig(merged);
     return merged;

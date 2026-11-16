@@ -1,0 +1,323 @@
+import { describe, expect, it, vi } from 'vitest';
+import { isMainModule } from '../src/index.js';
+import { ConfigStore } from '../src/shared/db.js';
+import {
+  AppConfigSchema,
+  cleanEnvString,
+  parseCliArgs,
+  parsePort,
+  redactAppConfig,
+  resolveEnvDefaults,
+  WsClientMessageSchema,
+  type WsServerMessage,
+} from '../src/shared/schemas.js';
+
+describe('Port and CLI argument parsing', () => {
+  it('parses valid port strings, boundaries and numeric types', () => {
+    expect(parsePort('3200', 'PORT')).toBe(3200);
+    expect(parsePort(3200, 'PORT')).toBe(3200);
+    expect(parsePort('1', 'PORT')).toBe(1);
+    expect(parsePort('65535', 'PORT')).toBe(65535);
+    expect(parsePort('  8080  ', 'PORT')).toBe(8080);
+  });
+
+  it('uses fallback for undefined, null or whitespace when fallback is provided', () => {
+    expect(parsePort(undefined, 'PORT', 3200)).toBe(3200);
+    expect(parsePort(null, 'PORT', 3200)).toBe(3200);
+    expect(parsePort('', 'PORT', 3200)).toBe(3200);
+    expect(parsePort('   ', 'PORT', 3200)).toBe(3200);
+  });
+
+  it('throws when port is missing or empty without fallback', () => {
+    expect(() => parsePort(undefined, '--port')).toThrow('requires a valid port number');
+    expect(() => parsePort('', '--port')).toThrow('requires a valid port number');
+    expect(() => parsePort('   ', '--port')).toThrow('requires a valid port number');
+  });
+
+  it('throws when port is out of range or not a valid positive integer', () => {
+    expect(() => parsePort('0', 'PORT')).toThrow('must be between 1 and 65535');
+    expect(() => parsePort('65536', 'PORT')).toThrow('must be between 1 and 65535');
+    expect(() => parsePort('-1', 'PORT')).toThrow('must be an integer between 1 and 65535');
+    expect(() => parsePort('abc', 'PORT')).toThrow('must be an integer between 1 and 65535');
+    expect(() => parsePort('3200.5', 'PORT')).toThrow('must be an integer between 1 and 65535');
+  });
+
+  it('parses default CLI args and respects environment variables', () => {
+    const defaults = parseCliArgs([], {});
+    expect(defaults).toEqual({
+      mockChat: false,
+      port: 3200,
+      host: '127.0.0.1',
+      target: undefined,
+    });
+
+    const withEnv = parseCliArgs([], {
+      PORT: '8080',
+      HOST: '0.0.0.0',
+      YOUTUBE_TARGET: 'https://youtube.com/watch?v=demo',
+    });
+    expect(withEnv.port).toBe(8080);
+    expect(withEnv.host).toBe('0.0.0.0');
+    expect(withEnv.target).toBe('https://youtube.com/watch?v=demo');
+  });
+
+  it('throws when PORT in environment is invalid', () => {
+    expect(() => parseCliArgs([], { PORT: 'invalid' })).toThrow(
+      'PORT must be an integer between 1 and 65535',
+    );
+    expect(() => parseCliArgs([], { PORT: '70000' })).toThrow('PORT must be between 1 and 65535');
+  });
+
+  it('parses CLI flags with separated values or equal sign', () => {
+    const args1 = parseCliArgs(['--mock-chat', '--port', '4000', '--host', 'localhost']);
+    expect(args1.mockChat).toBe(true);
+    expect(args1.port).toBe(4000);
+    expect(args1.host).toBe('localhost');
+
+    const args2 = parseCliArgs(['--port=5000', '--host=192.168.1.1', '--target=test-stream']);
+    expect(args2.port).toBe(5000);
+    expect(args2.host).toBe('192.168.1.1');
+    expect(args2.target).toBe('test-stream');
+  });
+
+  it('throws on malformed or missing CLI flag values', () => {
+    expect(() => parseCliArgs(['--port'])).toThrow('Flag --port requires a value');
+    expect(() => parseCliArgs(['--port', '--mock-chat'])).toThrow('Flag --port requires a value');
+    expect(() => parseCliArgs(['--port='])).toThrow('requires a valid port number');
+    expect(() => parseCliArgs(['--port', '0'])).toThrow('must be between 1 and 65535');
+    expect(() => parseCliArgs(['--host'])).toThrow('Flag --host requires a value');
+    expect(() => parseCliArgs(['--target'])).toThrow('Flag --target requires a value');
+  });
+});
+
+describe('Environment defaults resolution and sanitization', () => {
+  it('cleans empty and whitespace-only strings', () => {
+    expect(cleanEnvString(undefined)).toBeUndefined();
+    expect(cleanEnvString('')).toBeUndefined();
+    expect(cleanEnvString('   ')).toBeUndefined();
+    expect(cleanEnvString('  valid  ')).toBe('valid');
+  });
+
+  it('handles TTS_VOLUME edge cases correctly', () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    // Empty / whitespace should default to 1, avoiding Number("") -> 0
+    expect(resolveEnvDefaults({ TTS_VOLUME: '' }).tts.volume).toBe(1);
+    expect(resolveEnvDefaults({ TTS_VOLUME: '   ' }).tts.volume).toBe(1);
+    expect(resolveEnvDefaults({}).tts.volume).toBe(1);
+
+    // Literal 0 is valid and must be 0
+    expect(resolveEnvDefaults({ TTS_VOLUME: '0' }).tts.volume).toBe(0);
+    expect(resolveEnvDefaults({ TTS_VOLUME: '0.0' }).tts.volume).toBe(0);
+
+    // Valid intermediate numbers
+    expect(resolveEnvDefaults({ TTS_VOLUME: '0.45' }).tts.volume).toBe(0.45);
+    expect(resolveEnvDefaults({ TTS_VOLUME: '1' }).tts.volume).toBe(1);
+
+    // Invalid values emit warning and fallback to 1
+    expect(resolveEnvDefaults({ TTS_VOLUME: 'abc' }).tts.volume).toBe(1);
+    expect(resolveEnvDefaults({ TTS_VOLUME: '-0.5' }).tts.volume).toBe(1);
+    expect(resolveEnvDefaults({ TTS_VOLUME: '1.5' }).tts.volume).toBe(1);
+    expect(warnSpy).toHaveBeenCalled();
+
+    warnSpy.mockRestore();
+  });
+
+  it('inherits schema defaults when TTS_VOICE is empty or whitespace', () => {
+    const defaults = resolveEnvDefaults({ TTS_VOICE: '   ' });
+    expect(defaults.tts.voice).toBeUndefined();
+
+    const store = new ConfigStore({
+      dbPath: ':memory:',
+      envDefaults: defaults.config,
+    });
+    expect(store.getConfig().tts.voice).toBe('es-CO-GonzaloNeural');
+    store.close();
+  });
+
+  it('validates TTS_RATE and TTS_PITCH with safe fallbacks and warnings', () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const valid = resolveEnvDefaults({
+      TTS_RATE: '+15%',
+      TTS_PITCH: '-3Hz',
+    });
+    expect(valid.tts.rate).toBe('+15%');
+    expect(valid.tts.pitch).toBe('-3Hz');
+
+    const invalid = resolveEnvDefaults({
+      TTS_RATE: 'fast',
+      TTS_PITCH: '10Hz',
+    });
+    expect(invalid.tts.rate).toBeUndefined();
+    expect(invalid.tts.pitch).toBeUndefined();
+    expect(warnSpy).toHaveBeenCalledTimes(2);
+
+    const store = new ConfigStore({
+      dbPath: ':memory:',
+      envDefaults: invalid.config,
+    });
+    const config = store.getConfig();
+    expect(config.tts.rate).toBe('+0%');
+    expect(config.tts.pitch).toBe('+0Hz');
+    store.close();
+
+    warnSpy.mockRestore();
+  });
+});
+
+describe('ConfigStore password retention and explicit deletion', () => {
+  it('preserves existing obs.password when update provides empty string or undefined', () => {
+    const store = new ConfigStore({
+      dbPath: ':memory:',
+      envDefaults: {
+        obs: {
+          enabled: true,
+          url: 'ws://127.0.0.1:4455',
+          password: 'initial-secret-token',
+          playerInputName: 'Player',
+          signalInputName: 'Signal',
+          streamAudioEnabled: false,
+        },
+      },
+    });
+
+    expect(store.getConfig().obs.password).toBe('initial-secret-token');
+
+    // Updating unrelated setting preserves password
+    const afterTtsUpdate = store.updateConfig({ tts: { volume: 0.8 } });
+    expect(afterTtsUpdate.obs.password).toBe('initial-secret-token');
+    expect(store.getConfig().obs.password).toBe('initial-secret-token');
+
+    // Updating obs with empty password preserves existing password
+    const afterEmptyObs = store.updateConfig({ obs: { password: '' } });
+    expect(afterEmptyObs.obs.password).toBe('initial-secret-token');
+    expect(store.getConfig().obs.password).toBe('initial-secret-token');
+
+    // Updating obs with undefined password preserves existing password
+    const afterUndefinedObs = store.updateConfig({ obs: { url: 'ws://127.0.0.1:4456' } });
+    expect(afterUndefinedObs.obs.password).toBe('initial-secret-token');
+    expect(afterUndefinedObs.obs.url).toBe('ws://127.0.0.1:4456');
+
+    store.close();
+  });
+
+  it('updates obs.password when non-empty string is provided', () => {
+    const store = new ConfigStore({
+      dbPath: ':memory:',
+      envDefaults: {
+        obs: {
+          enabled: true,
+          url: 'ws://127.0.0.1:4455',
+          password: 'old-secret',
+          playerInputName: 'Player',
+          signalInputName: 'Signal',
+          streamAudioEnabled: false,
+        },
+      },
+    });
+
+    const updated = store.updateConfig({ obs: { password: 'brand-new-secret' } });
+    expect(updated.obs.password).toBe('brand-new-secret');
+    expect(store.getConfig().obs.password).toBe('brand-new-secret');
+
+    store.close();
+  });
+
+  it('clears obs.password when clearPassword is true', () => {
+    const store = new ConfigStore({
+      dbPath: ':memory:',
+      envDefaults: {
+        obs: {
+          enabled: true,
+          url: 'ws://127.0.0.1:4455',
+          password: 'must-be-cleared',
+          playerInputName: 'Player',
+          signalInputName: 'Signal',
+          streamAudioEnabled: false,
+        },
+      },
+    });
+
+    const cleared = store.updateConfig({ obs: { clearPassword: true } });
+    expect(cleared.obs.password).toBe('');
+    expect(store.getConfig().obs.password).toBe('');
+
+    store.close();
+  });
+});
+
+describe('redactAppConfig and security sanitization', () => {
+  it('strips obs.password and indicates hasObsPassword accurately', () => {
+    const rawConfig = AppConfigSchema.parse({
+      obs: {
+        password: 'super-sensitive-secret',
+      },
+    });
+
+    const redacted = redactAppConfig(rawConfig);
+    expect('password' in redacted.obs).toBe(false);
+    expect(redacted.hasObsPassword).toBe(true);
+    expect(redacted.obs.url).toBe('ws://127.0.0.1:4455');
+
+    const emptyPassConfig = AppConfigSchema.parse({
+      obs: {
+        password: '',
+      },
+    });
+
+    const redactedEmpty = redactAppConfig(emptyPassConfig);
+    expect('password' in redactedEmpty.obs).toBe(false);
+    expect(redactedEmpty.hasObsPassword).toBe(false);
+  });
+});
+
+describe('WebSocket message schemas', () => {
+  it('validates player_status server message format', () => {
+    const msg: WsServerMessage = {
+      type: 'player_status',
+      payload: { playerCount: 2 },
+    };
+    expect(msg.type).toBe('player_status');
+    expect(msg.payload.playerCount).toBe(2);
+  });
+
+  it('validates mute_user client messages with and without authorId', () => {
+    const validWithId = WsClientMessageSchema.safeParse({
+      type: 'mute_user',
+      authorName: 'SpamUser',
+      authorId: 'channel-123',
+    });
+    expect(validWithId.success).toBe(true);
+    if (validWithId.success) {
+      expect(validWithId.data).toEqual({
+        type: 'mute_user',
+        authorName: 'SpamUser',
+        authorId: 'channel-123',
+      });
+    }
+
+    const validWithoutId = WsClientMessageSchema.safeParse({
+      type: 'mute_user',
+      authorName: 'TrollName',
+    });
+    expect(validWithoutId.success).toBe(true);
+
+    const invalidEmptyName = WsClientMessageSchema.safeParse({
+      type: 'mute_user',
+      authorName: '',
+    });
+    expect(invalidEmptyName.success).toBe(false);
+
+    const invalidMissingName = WsClientMessageSchema.safeParse({
+      type: 'mute_user',
+    });
+    expect(invalidMissingName.success).toBe(false);
+  });
+});
+
+describe('Startup main module detection', () => {
+  it('evaluates isMainModule to false when imported inside unit tests', () => {
+    expect(isMainModule()).toBe(false);
+  });
+});

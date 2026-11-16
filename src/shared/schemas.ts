@@ -81,6 +81,26 @@ export const ObsSettingsSchema = z.object({
 });
 export type ObsSettings = z.infer<typeof ObsSettingsSchema>;
 
+export const ObsSettingsPatchSchema = ObsSettingsSchema.partial().extend({
+  clearPassword: z.boolean().optional(),
+});
+export type ObsSettingsPatch = z.infer<typeof ObsSettingsPatchSchema>;
+
+export type PublicObsSettings = Omit<ObsSettings, 'password'>;
+export type PublicAppConfig = Omit<AppConfig, 'obs'> & {
+  obs: PublicObsSettings;
+  hasObsPassword: boolean;
+};
+
+export function redactAppConfig(config: AppConfig): PublicAppConfig {
+  const { password, ...obsPublic } = config.obs;
+  return {
+    ...config,
+    obs: obsPublic,
+    hasObsPassword: Boolean(password && password.length > 0),
+  };
+}
+
 export const AppConfigSchema = z.object({
   target: z.string().default(''),
   sourceMode: SourceModeSchema.default('auto'),
@@ -95,7 +115,7 @@ export const ConfigPatchSchema = z.object({
   sourceMode: SourceModeSchema.optional(),
   tts: TtsSettingsSchema.partial().optional(),
   filters: FilterSettingsSchema.partial().optional(),
-  obs: ObsSettingsSchema.partial().optional(),
+  obs: ObsSettingsPatchSchema.optional(),
 });
 export type ConfigPatch = z.infer<typeof ConfigPatchSchema>;
 
@@ -144,7 +164,9 @@ export interface AppStats {
 }
 
 export interface RuntimeSnapshot {
-  config: AppConfig;
+  config: AppConfig | PublicAppConfig;
+  hasObsPassword?: boolean;
+  playerCount?: number;
   sourceStatus: SourceStatus;
   queue: QueuedSpeechItem[];
   isPaused: boolean;
@@ -168,6 +190,7 @@ export type WsServerMessage =
   | { type: 'stop_audio'; payload: { itemId?: string } }
   | { type: 'obs_status'; payload: { connected: boolean; streamAudio: boolean } }
   | { type: 'stats_update'; payload: AppStats }
+  | { type: 'player_status'; payload: { playerCount: number } }
   | { type: 'toast'; payload: { level: 'info' | 'warn' | 'error'; message: string } };
 
 export const WsClientMessageSchema = z.discriminatedUnion('type', [
@@ -184,5 +207,227 @@ export const WsClientMessageSchema = z.discriminatedUnion('type', [
     itemId: z.string(),
     reason: z.string().max(300).optional(),
   }),
+  z.object({
+    type: z.literal('mute_user'),
+    authorName: z.string().min(1).max(120),
+    authorId: z.string().max(120).optional(),
+  }),
 ]);
 export type WsClientMessage = z.infer<typeof WsClientMessageSchema>;
+
+export function cleanEnvString(val: string | undefined): string | undefined {
+  if (val === undefined || val === null) {
+    return undefined;
+  }
+  const trimmed = val.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+export function parsePort(raw: unknown, label = 'port', fallback?: number): number {
+  if (raw === undefined || raw === null) {
+    if (fallback !== undefined) {
+      return fallback;
+    }
+    throw new Error(`${label} requires a valid port number (1-65535)`);
+  }
+
+  if (typeof raw === 'number') {
+    if (!Number.isInteger(raw) || raw < 1 || raw > 65535) {
+      throw new Error(`${label} must be an integer between 1 and 65535, received: ${raw}`);
+    }
+    return raw;
+  }
+
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (trimmed === '') {
+      if (fallback !== undefined) {
+        return fallback;
+      }
+      throw new Error(`${label} requires a valid port number (1-65535)`);
+    }
+
+    if (!/^\d+$/.test(trimmed)) {
+      throw new Error(`${label} must be an integer between 1 and 65535, received: ${raw}`);
+    }
+
+    const n = Number(trimmed);
+    if (n < 1 || n > 65535) {
+      throw new Error(`${label} must be between 1 and 65535, received: ${raw}`);
+    }
+    return n;
+  }
+
+  throw new Error(`${label} requires a valid port number (1-65535)`);
+}
+
+export interface CliArgs {
+  mockChat: boolean;
+  port: number;
+  host: string;
+  target: string | undefined;
+}
+
+export function parseCliArgs(argv: string[], env: NodeJS.ProcessEnv = process.env): CliArgs {
+  let mockChat = false;
+  let port = parsePort(env.PORT, 'PORT', 3200);
+  let host = cleanEnvString(env.HOST) ?? '127.0.0.1';
+  let target = cleanEnvString(env.YOUTUBE_TARGET) ?? undefined;
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === undefined) {
+      continue;
+    }
+    if (arg === '--mock-chat') {
+      mockChat = true;
+    } else if (arg === '--port') {
+      const nextVal = argv[i + 1];
+      if (nextVal === undefined || nextVal.startsWith('--')) {
+        throw new Error('Flag --port requires a value (1-65535)');
+      }
+      port = parsePort(nextVal, '--port');
+      i += 1;
+    } else if (arg.startsWith('--port=')) {
+      const val = arg.slice('--port='.length);
+      port = parsePort(val, '--port');
+    } else if (arg === '--host') {
+      const nextVal = argv[i + 1];
+      if (nextVal === undefined || nextVal.startsWith('--')) {
+        throw new Error('Flag --host requires a value');
+      }
+      host = nextVal;
+      i += 1;
+    } else if (arg.startsWith('--host=')) {
+      host = arg.slice('--host='.length);
+    } else if (arg === '--target') {
+      const nextVal = argv[i + 1];
+      if (nextVal === undefined || nextVal.startsWith('--')) {
+        throw new Error('Flag --target requires a value');
+      }
+      target = nextVal;
+      i += 1;
+    } else if (arg.startsWith('--target=')) {
+      target = arg.slice('--target='.length);
+    }
+  }
+
+  return { mockChat, port, host, target };
+}
+
+function parseTtsVolume(raw: unknown): number {
+  if (raw === undefined || raw === null) {
+    return 1;
+  }
+  const str = String(raw).trim();
+  if (str === '') {
+    return 1;
+  }
+  const num = Number(str);
+  if (!Number.isFinite(num) || num < 0 || num > 1) {
+    console.warn(
+      `Invalid TTS_VOLUME "${str}". Expected a number between 0 and 1. Falling back to 1.`,
+    );
+    return 1;
+  }
+  return num;
+}
+
+function parseTtsRate(raw: unknown): string | undefined {
+  if (raw === undefined || raw === null) {
+    return undefined;
+  }
+  const str = String(raw).trim();
+  if (str === '') {
+    return undefined;
+  }
+  if (!/^[+-]\d+%$/.test(str)) {
+    console.warn(
+      `Invalid TTS_RATE "${str}". Expected format "[+-]\\d+%". Falling back to default.`,
+    );
+    return undefined;
+  }
+  return str;
+}
+
+function parseTtsPitch(raw: unknown): string | undefined {
+  if (raw === undefined || raw === null) {
+    return undefined;
+  }
+  const str = String(raw).trim();
+  if (str === '') {
+    return undefined;
+  }
+  if (!/^[+-]\d+Hz$/.test(str)) {
+    console.warn(
+      `Invalid TTS_PITCH "${str}". Expected format "[+-]\\d+Hz". Falling back to default.`,
+    );
+    return undefined;
+  }
+  return str;
+}
+
+export type DeepPartial<T> = {
+  [P in keyof T]?: T[P] extends object ? DeepPartial<T[P]> : T[P];
+};
+
+export interface ResolvedEnvDefaults {
+  host: string;
+  dataDir: string;
+  target?: string;
+  tts: Partial<TtsSettings>;
+  obs: Partial<ObsSettings>;
+  config: DeepPartial<AppConfig>;
+}
+
+export function resolveEnvDefaults(env: NodeJS.ProcessEnv = process.env): ResolvedEnvDefaults {
+  const host = cleanEnvString(env.HOST) ?? '127.0.0.1';
+  const dataDir = cleanEnvString(env.DATA_DIR) ?? './data';
+  const target = cleanEnvString(env.YOUTUBE_TARGET);
+  const voice = cleanEnvString(env.TTS_VOICE);
+  const rate = parseTtsRate(env.TTS_RATE);
+  const pitch = parseTtsPitch(env.TTS_PITCH);
+  const volume = parseTtsVolume(env.TTS_VOLUME);
+
+  const obsUrl = cleanEnvString(env.OBS_WS_URL);
+  const obsPassword = cleanEnvString(env.OBS_WS_PASSWORD) ?? '';
+  const obsPlayerInput = cleanEnvString(env.OBS_PLAYER_INPUT_NAME);
+  const obsSignalInput = cleanEnvString(env.OBS_SIGNAL_INPUT_NAME);
+
+  const tts: Partial<TtsSettings> = {
+    enabled: true,
+    engineMode: 'auto',
+    ...(voice !== undefined ? { voice } : {}),
+    ...(rate !== undefined ? { rate } : {}),
+    ...(pitch !== undefined ? { pitch } : {}),
+    volume,
+    speakAuthor: true,
+    superchatTemplate: '{author} donó {amount}: {text}',
+    memberTemplate: 'Nuevo miembro {author}: {text}',
+    maxQueueSize: 40,
+  };
+
+  const obs: Partial<ObsSettings> = {
+    enabled: true,
+    ...(obsUrl !== undefined ? { url: obsUrl } : {}),
+    password: obsPassword,
+    ...(obsPlayerInput !== undefined ? { playerInputName: obsPlayerInput } : {}),
+    ...(obsSignalInput !== undefined ? { signalInputName: obsSignalInput } : {}),
+    streamAudioEnabled: false,
+  };
+
+  const config: DeepPartial<AppConfig> = {
+    target: target ?? '',
+    tts,
+    obs,
+  };
+
+  return {
+    host,
+    dataDir,
+    target,
+    tts,
+    obs,
+    config,
+  };
+}
