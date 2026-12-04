@@ -45,6 +45,8 @@ export class HybridChatSource {
   private callbacks: SourceCallbacks | null = null;
   private consecutiveFailures = 0;
   private launchToken = 0;
+  private handlingFailureToken: number | null = null;
+  private startEpoch = 0;
   private lastResolvedVideoId: string | null = null;
   private status: SourceStatus = {
     state: 'disconnected',
@@ -78,13 +80,22 @@ export class HybridChatSource {
   }
 
   async start(target: string, mode: SourceMode, callbacks: SourceCallbacks): Promise<void> {
-    await this.stop();
+    const myStartEpoch = ++this.startEpoch;
+    await this.stopInternal(false);
+    if (myStartEpoch !== this.startEpoch) {
+      return;
+    }
     this.stopped = false;
     this.currentTarget = target.trim();
     this.currentMode = mode;
     this.callbacks = callbacks;
     this.consecutiveFailures = 0;
     this.lastResolvedVideoId = null;
+    this.status = {
+      ...this.status,
+      target: this.currentTarget,
+      resolvedVideoId: null,
+    };
 
     const parsed = extractYouTubeTarget(this.currentTarget);
     if (parsed?.kind === 'videoId') {
@@ -109,6 +120,11 @@ export class HybridChatSource {
   }
 
   async stop(): Promise<void> {
+    this.startEpoch += 1;
+    await this.stopInternal(true);
+  }
+
+  private async stopInternal(resetResolvedVideoId: boolean): Promise<void> {
     this.stopped = true;
     this.launchToken += 1;
     this.clearReconnectTimer();
@@ -119,6 +135,7 @@ export class HybridChatSource {
       ...this.status,
       state: 'disconnected',
       activeProvider: null,
+      resolvedVideoId: resetResolvedVideoId ? null : this.status.resolvedVideoId,
       message: 'Desconectado',
       reconnectAttempts: 0,
     });
@@ -165,6 +182,7 @@ export class HybridChatSource {
     }
 
     const currentToken = ++this.launchToken;
+    this.handlingFailureToken = null;
     await this.stopActiveSource();
 
     if (this.stopped || currentToken !== this.launchToken) {
@@ -279,9 +297,10 @@ export class HybridChatSource {
     err: Error,
     token: number,
   ): Promise<void> {
-    if (this.stopped || token !== this.launchToken) {
+    if (this.stopped || token !== this.launchToken || this.handlingFailureToken === token) {
       return;
     }
+    this.handlingFailureToken = token;
 
     this.clearHealthyResetTimer();
     this.consecutiveFailures += 1;

@@ -842,4 +842,76 @@ describe('HybridChatSource', () => {
     vi.useRealTimers();
     await hybrid.stop();
   });
+
+  it('counts synchronous error+end callbacks once and resets stale resolvedVideoId on target switch', async () => {
+    const errors: Error[] = [];
+    const cbHolder = { current: null as SourceCallbacks | null };
+    let firstStopDelayMs = 0;
+
+    const fakeInnertube: ChatSource = {
+      name: 'innertube',
+      async start(target, cb) {
+        cbHolder.current = cb;
+        if (target === 'dQw4w9WgXcQ') {
+          cb.onStatus({
+            state: 'connected',
+            activeProvider: 'innertube',
+            target,
+            resolvedVideoId: target,
+            message: 'ok',
+            reconnectAttempts: 0,
+            quotaUnitsUsed: 0,
+          });
+        } else {
+          cb.onStatus({
+            state: 'connecting',
+            activeProvider: 'innertube',
+            target,
+            resolvedVideoId: null,
+            message: 'resolving',
+            reconnectAttempts: 0,
+            quotaUnitsUsed: 0,
+          });
+        }
+      },
+      async stop() {
+        if (firstStopDelayMs > 0) {
+          await new Promise((r) => setTimeout(r, firstStopDelayMs));
+        }
+      },
+    };
+
+    const hybrid = new HybridChatSource({
+      apiKey: 'key',
+      maxInnertubeFailures: 2,
+      baseBackoffMs: 500,
+      innertubeFactory: () => fakeInnertube,
+    });
+
+    await hybrid.start('dQw4w9WgXcQ', 'auto', {
+      onEvent: () => {},
+      onStatus: () => {},
+      onError: (err) => errors.push(err),
+    });
+    expect(hybrid.getStatus().resolvedVideoId).toBe('dQw4w9WgXcQ');
+
+    // Simulate LiveChat emitting error + end synchronously during stop()
+    firstStopDelayMs = 20;
+    cbHolder.current?.onError?.(new FatalSourceError('Chat deshabilitado'));
+    cbHolder.current?.onError?.(new Error('Finalizó el directo'));
+    await new Promise((r) => setTimeout(r, 40));
+
+    expect(errors).toHaveLength(1);
+    expect(hybrid.getStatus().reconnectAttempts).toBe(1);
+    expect(hybrid.getStatus().state).toBe('error');
+
+    // Switching to an unresolved handle clears stale resolvedVideoId
+    firstStopDelayMs = 0;
+    await hybrid.start('@NewHandle', 'auto', {
+      onEvent: () => {},
+      onStatus: () => {},
+    });
+    expect(hybrid.getStatus().resolvedVideoId).toBeNull();
+    await hybrid.stop();
+  });
 });

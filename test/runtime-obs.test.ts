@@ -373,4 +373,84 @@ describe('ObsBridge epoch/seq, monitor sync, and exponential backoff', () => {
 
     expect(timerDelays.slice(0, 4)).toEqual([25, 50, 100, 100]);
   });
+
+  it('does not emit connected status when stopped mid-sync and allows idempotent runtime.stop()', async () => {
+    const client = new MockObsClient();
+    let resolveMonitorCheck: (() => void) | null = null;
+    client.call = async (type: any, data: any) => {
+      client.calls.push({ type, data });
+      if (type === 'GetInputAudioMonitorType') {
+        await new Promise<void>((resolve) => {
+          resolveMonitorCheck = resolve;
+        });
+        return { monitorType: OBS_MONITOR_ONLY };
+      }
+      return undefined;
+    };
+
+    const changes: Array<{ connected: boolean; streamAudio: boolean }> = [];
+    const bridge = new ObsBridge({
+      reconnectMs: 25,
+      clientFactory: () => client,
+    });
+
+    const startPromise = bridge.start(
+      {
+        enabled: true,
+        url: 'ws://127.0.0.1:4455',
+        password: '',
+        playerInputName: 'P',
+        signalInputName: 'S',
+        streamAudioEnabled: false,
+      },
+      {
+        onConnectionChange: (connected, streamAudio) => changes.push({ connected, streamAudio }),
+        onHotkeyAction: () => undefined,
+      },
+    );
+
+    await expect.poll(() => resolveMonitorCheck !== null).toBe(true);
+    await bridge.stop();
+    resolveMonitorCheck!();
+    await startPromise;
+
+    expect(changes.some((c) => c.connected)).toBe(false);
+
+    // Concurrent mute_user calls must preserve both muted users, and double runtime.stop() must not throw
+    const fakeSource: ChatSource = {
+      name: 'mock',
+      async start() {},
+      async stop() {},
+    };
+    const configStore = new ConfigStore({
+      dbPath: ':memory:',
+      envDefaults: { target: 'mock', sourceMode: 'mock', obs: { enabled: false } },
+    });
+    const runtime = new RuntimeController({
+      configStore,
+      chatSource: new HybridChatSource({ mockFactory: () => fakeSource }),
+      ttsManager: new TtsManager({
+        edgeProvider: {
+          name: 'edge',
+          synthesize: async () => ({
+            buffer: Buffer.from('x'),
+            mimeType: 'audio/mpeg',
+            provider: 'edge',
+          }),
+        },
+      }),
+      obsBridge: new ObsBridge({ clientFactory: () => new MockObsClient() }),
+    });
+    await runtime.start();
+
+    await Promise.all([
+      runtime.handleClientMessage({ type: 'mute_user', authorName: 'UserA', authorId: 'UC_A' }),
+      runtime.handleClientMessage({ type: 'mute_user', authorName: 'UserB', authorId: 'UC_B' }),
+    ]);
+    expect(runtime.getSnapshot().config.filters.blockedUsers).toEqual(
+      expect.arrayContaining(['UserA', 'UserB']),
+    );
+
+    await expect(Promise.all([runtime.stop(), runtime.stop()])).resolves.toBeDefined();
+  });
 });

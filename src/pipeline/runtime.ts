@@ -67,6 +67,7 @@ export class RuntimeController {
   private synthesizingItem: QueuedSpeechItem | null = null;
   private stopped = false;
   private startPromise: Promise<unknown> | null = null;
+  private stopPromise: Promise<void> | null = null;
   private configMutexChain: Promise<unknown> = Promise.resolve();
 
   constructor(deps: RuntimeControllerDeps) {
@@ -127,11 +128,25 @@ export class RuntimeController {
 
   async start(): Promise<void> {
     this.stopped = false;
-    this.startPromise = Promise.allSettled([this.startObsBridge(), this.startChatSource()]);
+    this.stopPromise = null;
+    this.startPromise = this.runWithConfigMutex(async () => {
+      if (this.stopped) {
+        return;
+      }
+      await Promise.allSettled([this.startObsBridge(), this.startChatSource()]);
+    });
     await this.startPromise;
   }
 
   async stop(): Promise<void> {
+    if (this.stopPromise) {
+      return this.stopPromise;
+    }
+    this.stopPromise = this.performStop();
+    return this.stopPromise;
+  }
+
+  private async performStop(): Promise<void> {
     this.stopped = true;
     this.playbackEpoch += 1;
     if (this.synthesizingAbort) {
@@ -143,68 +158,91 @@ export class RuntimeController {
     this.currentSpeech = null;
     this.ttsManager.setPinnedAudio(null);
 
+    await Promise.allSettled([this.chatSource.stop(), this.obsBridge.stop()]);
+
     if (this.startPromise) {
       await this.startPromise.catch(() => undefined);
     }
     await this.configMutexChain.catch(() => undefined);
 
-    await this.chatSource.stop();
-    await this.obsBridge.stop();
-    await this.ttsManager.dispose?.();
+    await Promise.allSettled([
+      this.chatSource.stop(),
+      this.obsBridge.stop(),
+      this.ttsManager.dispose?.(),
+    ]);
     this.configStore.close();
   }
 
   async updateConfig(patch: ConfigPatch): Promise<PublicAppConfig> {
-    return this.runWithConfigMutex(async () => {
-      if (this.stopped) {
-        return redactAppConfig(this.config);
+    return this.runWithConfigMutex(async () => this.applyConfigPatchUnlocked(patch));
+  }
+
+  private async applyConfigPatchUnlocked(patch: ConfigPatch): Promise<PublicAppConfig> {
+    if (this.stopped) {
+      return redactAppConfig(this.config);
+    }
+    const prev = this.config;
+    const next = this.configStore.updateConfig(patch);
+    this.config = next;
+    this.queue.setMaxSize(next.tts.maxQueueSize);
+
+    const obsChanged =
+      prev.obs.enabled !== next.obs.enabled ||
+      prev.obs.url !== next.obs.url ||
+      prev.obs.password !== next.obs.password ||
+      prev.obs.playerInputName !== next.obs.playerInputName ||
+      prev.obs.signalInputName !== next.obs.signalInputName;
+
+    if (obsChanged) {
+      await this.startObsBridge();
+    } else if (prev.obs.streamAudioEnabled !== next.obs.streamAudioEnabled) {
+      await this.obsBridge.setStreamAudioEnabled(next.obs.streamAudioEnabled);
+    }
+
+    const sourceChanged = prev.target !== next.target || prev.sourceMode !== next.sourceMode;
+    if (sourceChanged) {
+      await this.startChatSource();
+    }
+
+    if (!next.tts.enabled) {
+      if (this.synthesizingItem) {
+        const item = this.synthesizingItem;
+        this.playbackEpoch += 1;
+        this.synthesizingAbort?.abort();
+        this.synthesizingAbort = null;
+        this.synthesizingItem = null;
+        this.requeueInterruptedItem(item);
+        this.broadcast({
+          type: 'queue_update',
+          payload: { queue: this.queue.toArray(), isPaused: this.isPaused },
+        });
       }
-      const prev = this.config;
-      const next = this.configStore.updateConfig(patch);
-      this.config = next;
-      this.queue.setMaxSize(next.tts.maxQueueSize);
-
-      const obsChanged =
-        prev.obs.enabled !== next.obs.enabled ||
-        prev.obs.url !== next.obs.url ||
-        prev.obs.password !== next.obs.password ||
-        prev.obs.playerInputName !== next.obs.playerInputName ||
-        prev.obs.signalInputName !== next.obs.signalInputName;
-
-      if (obsChanged) {
-        await this.startObsBridge();
-      } else if (prev.obs.streamAudioEnabled !== next.obs.streamAudioEnabled) {
-        await this.obsBridge.setStreamAudioEnabled(next.obs.streamAudioEnabled);
+      if (this.currentSpeech) {
+        this.skipCurrent();
       }
+    } else if (next.tts.enabled && !this.isPaused && !this.currentSpeech) {
+      void this.advancePlayback();
+    }
 
-      const sourceChanged = prev.target !== next.target || prev.sourceMode !== next.sourceMode;
-      if (sourceChanged) {
-        await this.startChatSource();
-      }
+    this.broadcast({ type: 'snapshot', payload: this.getSnapshot() });
+    return redactAppConfig(next);
+  }
 
-      if (!next.tts.enabled) {
-        if (this.synthesizingItem) {
-          const item = this.synthesizingItem;
-          this.playbackEpoch += 1;
-          this.synthesizingAbort?.abort();
-          this.synthesizingAbort = null;
-          this.synthesizingItem = null;
-          this.queue.prepend(item);
-          this.broadcast({
-            type: 'queue_update',
-            payload: { queue: this.queue.toArray(), isPaused: this.isPaused },
-          });
-        }
-        if (this.currentSpeech) {
-          this.skipCurrent();
-        }
-      } else if (next.tts.enabled && !this.isPaused && !this.currentSpeech) {
-        void this.advancePlayback();
-      }
-
-      this.broadcast({ type: 'snapshot', payload: this.getSnapshot() });
-      return redactAppConfig(next);
-    });
+  private requeueInterruptedItem(item: QueuedSpeechItem): void {
+    const prep = this.queue.prepend(item);
+    if (!prep.accepted) {
+      this.recordAndBroadcastMessage({
+        event: item.event,
+        status: 'dropped',
+        reason: 'queue_full',
+      });
+    } else if (prep.droppedItem) {
+      this.recordAndBroadcastMessage({
+        event: prep.droppedItem.event,
+        status: 'dropped',
+        reason: 'queue_overflow',
+      });
+    }
   }
 
   async handleClientMessage(msg: WsClientMessage): Promise<void> {
@@ -271,16 +309,13 @@ export class RuntimeController {
   }
 
   private async handleMuteUser(authorName: string, authorId?: string): Promise<void> {
-    const normTarget = authorName.trim().toLowerCase();
-    const alreadyBlocked = this.config.filters.blockedUsers.some(
-      (u) => u.trim().toLowerCase() === normTarget,
-    );
-    if (!alreadyBlocked) {
-      const updatedBlocked = [...this.config.filters.blockedUsers, authorName.trim()];
-      await this.updateConfig({ filters: { blockedUsers: updatedBlocked } });
+    const trimmedName = authorName.trim();
+    if (!trimmedName) {
+      return;
     }
+    const normTarget = trimmedName.toLowerCase();
 
-    const removed = this.queue.removeByUser(authorName, authorId);
+    const removed = this.queue.removeByUser(trimmedName, authorId);
     for (const item of removed) {
       const existing = this.recentMessages.toArray().findLast((e) => e.event.id === item.event.id);
       if (existing) {
@@ -320,6 +355,19 @@ export class RuntimeController {
         reason: 'blocked_user',
       });
     }
+
+    await this.runWithConfigMutex(async () => {
+      if (this.stopped) {
+        return;
+      }
+      const alreadyBlocked = this.config.filters.blockedUsers.some(
+        (u) => u.trim().toLowerCase() === normTarget,
+      );
+      if (!alreadyBlocked) {
+        const updatedBlocked = [...this.config.filters.blockedUsers, trimmedName];
+        await this.applyConfigPatchUnlocked({ filters: { blockedUsers: updatedBlocked } });
+      }
+    });
   }
 
   private async startChatSource(): Promise<void> {
@@ -475,7 +523,7 @@ export class RuntimeController {
         this.synthesizingAbort?.abort();
         this.synthesizingAbort = null;
         this.synthesizingItem = null;
-        this.queue.prepend(item);
+        this.requeueInterruptedItem(item);
       }
     }
     this.broadcast({

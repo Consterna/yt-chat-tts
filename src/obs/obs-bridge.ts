@@ -69,6 +69,7 @@ export class ObsBridge {
   private lastSignalSeq = -1;
   private connecting = false;
   private stopped = true;
+  private startEpoch = 0;
   private hasWarnedOffline = false;
 
   constructor(options: ObsBridgeOptions = {}) {
@@ -87,11 +88,15 @@ export class ObsBridge {
   }
 
   async start(settings: ObsSettings, callbacks: ObsBridgeCallbacks): Promise<void> {
+    const myStartEpoch = ++this.startEpoch;
     const targetChanged =
       !this.settings ||
       this.settings.url !== settings.url ||
       (!this.settings.enabled && settings.enabled);
-    await this.stop();
+    await this.stopInternal();
+    if (myStartEpoch !== this.startEpoch) {
+      return;
+    }
     if (targetChanged) {
       this.hasWarnedOffline = false;
     }
@@ -112,6 +117,11 @@ export class ObsBridge {
   }
 
   async stop(): Promise<void> {
+    this.startEpoch += 1;
+    await this.stopInternal();
+  }
+
+  private async stopInternal(): Promise<void> {
     this.stopped = true;
     this.connecting = false;
     this.clearReconnectTimer();
@@ -262,6 +272,9 @@ export class ObsBridge {
       this.hasWarnedOffline = false;
       this.reconnectAttempts = 0;
       await this.syncMonitorTypeOnConnect(client, this.settings);
+      if (this.stopped || !this.connected || this.client !== client) {
+        return;
+      }
       this.callbacks?.onConnectionChange(true, this.streamAudio);
       this.callbacks?.onLog?.('info', `Conectado a OBS WebSocket (${this.settings.url})`);
     } catch {

@@ -81,6 +81,7 @@ while ($true) {
     if ($trimmed.Length -eq 0) { continue }
 
     try {
+        $id = $null
         $req = $trimmed | ConvertFrom-Json
         $id = $req.id
         $text = $req.text
@@ -157,6 +158,7 @@ export class SapiFallbackProvider implements TtsProvider {
     }
   >();
   private mutexChain: Promise<void> = Promise.resolve();
+  private disposed = false;
 
   constructor(options: SapiProviderOptions = {}) {
     this.timeoutMs = options.timeoutMs ?? 8_000;
@@ -191,6 +193,10 @@ export class SapiFallbackProvider implements TtsProvider {
       throw new Error(`Windows SAPI5 fallback no disponible en plataforma "${this.platform}"`);
     }
 
+    if (this.disposed) {
+      throw new Error('SapiFallbackProvider desechado');
+    }
+
     if (options?.signal?.aborted) {
       const abortErr = new Error('Operación de síntesis TTS abortada');
       abortErr.name = 'AbortError';
@@ -202,6 +208,9 @@ export class SapiFallbackProvider implements TtsProvider {
     }
 
     return this.runWithMutex(async () => {
+      if (this.disposed) {
+        throw new Error('SapiFallbackProvider desechado');
+      }
       if (options?.signal?.aborted) {
         const abortErr = new Error('Operación de síntesis TTS abortada');
         abortErr.name = 'AbortError';
@@ -371,6 +380,9 @@ export class SapiFallbackProvider implements TtsProvider {
   }
 
   private getOrCreateWorker(): SapiWorkerState {
+    if (this.disposed) {
+      throw new Error('SapiFallbackProvider desechado');
+    }
     if (this.worker && !this.worker.dead && this.worker.child.exitCode === null) {
       return this.worker;
     }
@@ -409,6 +421,7 @@ export class SapiFallbackProvider implements TtsProvider {
       dead: false,
     };
 
+    child.stderr?.resume();
     child.stdin?.on('error', (err: unknown) => {
       if ((err as NodeJS.ErrnoException)?.code === 'EPIPE') {
         return;
@@ -474,7 +487,9 @@ export class SapiFallbackProvider implements TtsProvider {
   }
 
   async dispose(): Promise<void> {
-    this.discardWorker();
+    this.disposed = true;
     this.handleWorkerFailure(new Error('SapiFallbackProvider desechado'));
+    this.discardWorker();
+    await this.mutexChain.catch(() => undefined);
   }
 }

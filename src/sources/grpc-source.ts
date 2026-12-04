@@ -503,8 +503,8 @@ export class GrpcOfficialSource implements ChatSource {
         isSuperChat,
         isMember: isMember || kind === 'membership' || kind === 'gift_membership',
       }),
-      authorId: author?.channel_id ?? snippet.author_channel_id ?? '',
-      authorName: author?.display_name ?? 'Usuario',
+      authorId: author?.channel_id || snippet.author_channel_id || '',
+      authorName: author?.display_name?.trim() || 'Usuario',
       isOwner,
       isModerator,
       isMember: isMember || kind === 'membership' || kind === 'gift_membership',
@@ -513,7 +513,7 @@ export class GrpcOfficialSource implements ChatSource {
       amountDisplay,
       amountMicros: Number.isFinite(amountMicros) ? amountMicros : undefined,
       currency,
-      publishedAt: snippet.published_at ?? new Date().toISOString(),
+      publishedAt: snippet.published_at || new Date().toISOString(),
     };
   }
 }

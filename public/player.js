@@ -121,6 +121,9 @@ async function playSpeech(speech) {
     }
     const reason = err instanceof Error ? err.message : 'Error al reproducir audio';
     showToast('warn', reason);
+    if (!currentSpeech || currentSpeech.item.id !== speech.item.id) {
+      return;
+    }
     sendWs({ type: 'playback_error', itemId: speech.item.id, reason });
     currentSpeech = null;
     renderNowPlaying(null);
@@ -253,6 +256,8 @@ function connectWs() {
           (!currentSpeech || currentSpeech.item.id !== snap.currentSpeech.item.id)
         ) {
           void playSpeech(snap.currentSpeech);
+        } else if (!snap.currentSpeech && currentSpeech) {
+          stopCurrentPlayback();
         }
         break;
       }

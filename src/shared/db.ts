@@ -21,6 +21,7 @@ export interface ConfigStoreOptions {
  */
 export class ConfigStore {
   private readonly db: DatabaseSync;
+  private closed = false;
 
   constructor(options: ConfigStoreOptions) {
     if (options.dbPath !== ':memory:') {
@@ -87,6 +88,10 @@ export class ConfigStore {
   }
 
   close(): void {
+    if (this.closed) {
+      return;
+    }
+    this.closed = true;
     this.db.close();
   }
 

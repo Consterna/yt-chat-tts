@@ -115,7 +115,8 @@ function toIsoTimestamp(usec: string | number | undefined, fallbackMs: number): 
     const ms = numeric > 1e14 ? Math.floor(numeric / 1000) : numeric;
     return new Date(ms).toISOString();
   }
-  return new Date(fallbackMs).toISOString();
+  const safeFallback = Number.isFinite(fallbackMs) ? fallbackMs : Date.now();
+  return new Date(safeFallback).toISOString();
 }
 
 export interface InnerTubeSourceOptions {

@@ -602,4 +602,66 @@ describe('SapiFallbackProvider', () => {
     },
     15_000,
   );
+
+  it('rejects queued requests and does not spawn a worker after dispose()', async () => {
+    let spawnCount = 0;
+    const spawnFn: any = () => {
+      spawnCount += 1;
+      const stdin = new PassThrough();
+      const stdout = new PassThrough();
+      const child: any = new EventEmitter();
+      child.stdin = stdin;
+      child.stdout = stdout;
+      child.stderr = new PassThrough();
+      child.exitCode = null;
+      child.kill = () => {
+        child.exitCode = 1;
+        child.emit('exit', 1, 'SIGKILL');
+      };
+      return child;
+    };
+
+    const provider = new SapiFallbackProvider({
+      platform: 'win32',
+      timeoutMs: 2_000,
+      spawnFn,
+    });
+
+    const p1 = provider.synthesize({
+      text: 'En curso',
+      voice: 'es-CO-GonzaloNeural',
+      rate: '+0%',
+      pitch: '+0Hz',
+    });
+    const p2 = provider.synthesize({
+      text: 'En cola sin signal',
+      voice: 'es-CO-GonzaloNeural',
+      rate: '+0%',
+      pitch: '+0Hz',
+    });
+
+    const p1Promise = p1.then(
+      () => null,
+      (err: Error) => err,
+    );
+    const p2Promise = p2.then(
+      () => null,
+      (err: Error) => err,
+    );
+
+    await new Promise((r) => setTimeout(r, 15));
+    await provider.dispose();
+
+    expect((await p1Promise)?.message).toMatch(/desechado/i);
+    expect((await p2Promise)?.message).toMatch(/desechado/i);
+    await expect(
+      provider.synthesize({
+        text: 'Post dispose',
+        voice: 'es-CO-GonzaloNeural',
+        rate: '+0%',
+        pitch: '+0Hz',
+      }),
+    ).rejects.toThrow(/desechado/i);
+    expect(spawnCount).toBe(1);
+  });
 });

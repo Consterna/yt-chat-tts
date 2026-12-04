@@ -462,19 +462,24 @@ function handleSnapshot(snap) {
 }
 
 async function patchConfig(patch) {
-  const res = await fetch('/api/config', {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(patch),
-  });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({ error: 'Error al guardar' }));
-    showToast('error', err.error ?? 'Error al guardar configuración');
+  try {
+    const res = await fetch('/api/config', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: 'Error al guardar' }));
+      showToast('error', err.error ?? 'Error al guardar configuración');
+      return null;
+    }
+    const updated = await res.json();
+    showToast('info', 'Configuración guardada');
+    return updated;
+  } catch {
+    showToast('error', 'Error de red al guardar configuración');
     return null;
   }
-  const updated = await res.json();
-  showToast('info', 'Configuración guardada');
-  return updated;
 }
 
 async function loadVoices() {
