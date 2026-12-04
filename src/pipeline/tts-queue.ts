@@ -58,6 +58,70 @@ export class TtsPriorityQueue {
     return { accepted: true, droppedItem };
   }
 
+  prepend(item: QueuedSpeechItem): EnqueueResult {
+    let droppedItem: QueuedSpeechItem | undefined;
+
+    if (this.size >= this.maxSize) {
+      if (this.normals.length > 0) {
+        droppedItem = this.normals.shift();
+      } else if (this.members.length > 0 && item.priority === 'superchat') {
+        droppedItem = this.members.shift();
+      } else if (this.superchats.length > 0 && item.priority === 'superchat') {
+        droppedItem = this.superchats.shift();
+      } else {
+        return { accepted: false };
+      }
+    }
+
+    if (item.priority === 'superchat') {
+      this.superchats.unshift(item);
+    } else if (item.priority === 'member') {
+      this.members.unshift(item);
+    } else {
+      this.normals.unshift(item);
+    }
+
+    return { accepted: true, droppedItem };
+  }
+
+  removeByUser(authorName: string, authorId?: string): QueuedSpeechItem[] {
+    const normName = authorName.trim().toLowerCase();
+    const normId = authorId?.trim().toLowerCase();
+    const matches = (item: QueuedSpeechItem): boolean => {
+      if (normName && item.event.authorName.trim().toLowerCase() === normName) {
+        return true;
+      }
+      if (normId && item.event.authorId && item.event.authorId.trim().toLowerCase() === normId) {
+        return true;
+      }
+      return false;
+    };
+
+    const removed: QueuedSpeechItem[] = [];
+    const filterTier = (tier: QueuedSpeechItem[]) => {
+      let writeIdx = 0;
+      for (let i = 0; i < tier.length; i += 1) {
+        const item = tier[i];
+        if (!item) {
+          continue;
+        }
+        if (matches(item)) {
+          removed.push(item);
+        } else {
+          tier[writeIdx] = item;
+          writeIdx += 1;
+        }
+      }
+      tier.length = writeIdx;
+    };
+
+    filterTier(this.superchats);
+    filterTier(this.members);
+    filterTier(this.normals);
+
+    return removed;
+  }
+
   dequeue(): QueuedSpeechItem | null {
     return this.superchats.shift() ?? this.members.shift() ?? this.normals.shift() ?? null;
   }

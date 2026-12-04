@@ -1,0 +1,376 @@
+import { EventEmitter } from 'node:events';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  OBS_MONITOR_AND_OUTPUT,
+  OBS_MONITOR_ONLY,
+  ObsBridge,
+  type ObsClientLike,
+} from '../src/obs/obs-bridge.js';
+import { RuntimeController } from '../src/pipeline/runtime.js';
+import { ActionBus } from '../src/shared/action-bus.js';
+import { ConfigStore } from '../src/shared/db.js';
+import type { ChatEvent, WsServerMessage } from '../src/shared/schemas.js';
+import { HybridChatSource } from '../src/sources/hybrid-source.js';
+import type { ChatSource, SourceCallbacks } from '../src/sources/types.js';
+import type { TtsProvider } from '../src/tts/edge-tts-provider.js';
+import { TtsManager } from '../src/tts/tts-manager.js';
+
+class MockObsClient extends EventEmitter implements ObsClientLike {
+  calls: Array<{ type: string; data: unknown }> = [];
+  monitorType: string = OBS_MONITOR_ONLY;
+  throwOnGet = false;
+  failConnectCount = 0;
+
+  async connect(): Promise<void> {
+    if (this.failConnectCount > 0) {
+      this.failConnectCount -= 1;
+      throw new Error('OBS offline');
+    }
+  }
+  async disconnect(): Promise<void> {}
+  async call(type: any, data: any): Promise<any> {
+    this.calls.push({ type, data });
+    if (type === 'GetInputAudioMonitorType') {
+      if (this.throwOnGet) {
+        throw new Error('Input not found');
+      }
+      return { monitorType: this.monitorType };
+    }
+    if (type === 'SetInputAudioMonitorType' && data?.monitorType) {
+      this.monitorType = data.monitorType;
+    }
+    return undefined;
+  }
+}
+
+function makeChatEvent(
+  id: string,
+  text: string,
+  authorName = 'Viewer',
+  authorId = 'UC_v1',
+): ChatEvent {
+  return {
+    id,
+    source: 'mock',
+    kind: 'text',
+    priority: 'normal',
+    authorId,
+    authorName,
+    isOwner: false,
+    isModerator: false,
+    isMember: false,
+    isVerified: false,
+    text,
+    publishedAt: new Date().toISOString(),
+  };
+}
+
+describe('RuntimeController lifecycle, cancellation, mute_user, and ActionBus', () => {
+  it('aborts in-flight synthesis on pause (re-queueing to front), skip, clear, disable, and stop', async () => {
+    let sourceCb: SourceCallbacks | null = null;
+    const fakeSource: ChatSource = {
+      name: 'mock',
+      async start(_t, cb) {
+        sourceCb = cb;
+      },
+      async stop() {},
+    };
+
+    const pendingSyntheses: Array<{
+      text: string;
+      signal?: AbortSignal;
+      resolve: (buf: Buffer) => void;
+      reject: (err: Error) => void;
+    }> = [];
+
+    const slowEdge: TtsProvider = {
+      name: 'edge',
+      synthesize(req, opts) {
+        return new Promise((resolve, reject) => {
+          const entry = {
+            text: req.text,
+            signal: opts?.signal,
+            resolve: (buffer: Buffer) =>
+              resolve({ buffer, mimeType: 'audio/mpeg', provider: 'edge' }),
+            reject,
+          };
+          pendingSyntheses.push(entry);
+          opts?.signal?.addEventListener('abort', () => {
+            reject(new Error('Aborted'));
+          });
+        });
+      },
+    };
+
+    const sapiProvider: TtsProvider = {
+      name: 'sapi',
+      async synthesize() {
+        return { buffer: Buffer.from('SAPI'), mimeType: 'audio/wav', provider: 'sapi' };
+      },
+      dispose: vi.fn(async () => undefined),
+    };
+
+    const configStore = new ConfigStore({
+      dbPath: ':memory:',
+      envDefaults: { target: 'mock', sourceMode: 'mock', obs: { enabled: false } },
+    });
+    const chatSource = new HybridChatSource({ mockFactory: () => fakeSource });
+    const ttsManager = new TtsManager({ edgeProvider: slowEdge, sapiProvider });
+    const obsBridge = new ObsBridge({ clientFactory: () => new MockObsClient() });
+
+    const runtime = new RuntimeController({ configStore, chatSource, ttsManager, obsBridge });
+    const messages: WsServerMessage[] = [];
+    runtime.subscribe((m) => messages.push(m));
+    await runtime.start();
+
+    sourceCb!.onEvent(makeChatEvent('e1', 'Primera frase', 'Ana', 'UC_1'));
+    await new Promise((r) => setTimeout(r, 15));
+    expect(pendingSyntheses).toHaveLength(1);
+    expect(pendingSyntheses[0]!.signal?.aborted).toBe(false);
+
+    // Pause during synthesis aborts in-flight and puts item back at front of queue
+    await runtime.handleClientMessage({ type: 'pause' });
+    expect(pendingSyntheses[0]!.signal?.aborted).toBe(true);
+    expect(runtime.getSnapshot().queue.map((q) => q.event.id)).toEqual(['e1']);
+    expect(messages.some((m) => m.type === 'play_audio')).toBe(false);
+
+    // Resume restarts synthesis; skip during synthesis marks dropped/skipped and doesn't emit play_audio
+    await runtime.handleClientMessage({ type: 'resume' });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(pendingSyntheses).toHaveLength(2);
+    await runtime.handleClientMessage({ type: 'skip' });
+    expect(pendingSyntheses[1]!.signal?.aborted).toBe(true);
+    expect(runtime.getSnapshot().recentMessages.map((r) => [r.event.id, r.status])).toEqual([
+      ['e1', 'dropped'],
+    ]);
+
+    // Enqueue and disable TTS mid-synthesis -> re-queued, aborted
+    sourceCb!.onEvent(makeChatEvent('e2', 'Segunda frase', 'Luis', 'UC_2'));
+    await new Promise((r) => setTimeout(r, 15));
+    expect(pendingSyntheses).toHaveLength(3);
+    await runtime.updateConfig({ tts: { enabled: false } });
+    expect(pendingSyntheses[2]!.signal?.aborted).toBe(true);
+    expect(runtime.getSnapshot().queue.map((q) => q.event.id)).toEqual(['e2']);
+
+    // Re-enable and complete, verifying single recentMessage row (upsert without duplicates)
+    await runtime.updateConfig({ tts: { enabled: true } });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(pendingSyntheses).toHaveLength(4);
+    pendingSyntheses[3]!.resolve(Buffer.from('AUDIO_OK'));
+    await new Promise((r) => setTimeout(r, 15));
+    const currentId = runtime.getSnapshot().currentSpeech!.item.id;
+    await runtime.handleClientMessage({ type: 'playback_ended', itemId: currentId });
+    expect(runtime.getSnapshot().recentMessages.filter((r) => r.event.id === 'e2')).toHaveLength(1);
+    expect(runtime.getSnapshot().recentMessages.find((r) => r.event.id === 'e2')?.status).toBe(
+      'spoken',
+    );
+
+    await runtime.stop();
+    expect(sapiProvider.dispose).toHaveBeenCalledTimes(1);
+  });
+
+  it('handles mute_user (purges queue + skips active), stats.deduplicated, ActionBus post-filter, and player_status', async () => {
+    let sourceCb: SourceCallbacks | null = null;
+    const fakeSource: ChatSource = {
+      name: 'mock',
+      async start(_t, cb) {
+        sourceCb = cb;
+      },
+      async stop() {},
+    };
+
+    const actionEvents: string[] = [];
+    const actionBus = new ActionBus();
+    actionBus.register({
+      name: 'cmd-spy',
+      handle(ev) {
+        actionEvents.push(ev.id);
+      },
+    });
+
+    const edgeProvider: TtsProvider = {
+      name: 'edge',
+      async synthesize(req) {
+        return { buffer: Buffer.from(req.text), mimeType: 'audio/mpeg', provider: 'edge' };
+      },
+    };
+
+    const configStore = new ConfigStore({
+      dbPath: ':memory:',
+      envDefaults: {
+        target: 'mock',
+        sourceMode: 'mock',
+        filters: { blockedWords: ['groseria'], cooldownMs: 0 },
+        obs: { enabled: false },
+      },
+    });
+    const chatSource = new HybridChatSource({ mockFactory: () => fakeSource });
+    const ttsManager = new TtsManager({ edgeProvider });
+    const obsBridge = new ObsBridge({ clientFactory: () => new MockObsClient() });
+
+    const runtime = new RuntimeController({
+      configStore,
+      chatSource,
+      ttsManager,
+      obsBridge,
+      actionBus,
+    });
+    const wsEvents: WsServerMessage[] = [];
+    runtime.subscribe((m) => wsEvents.push(m));
+    await runtime.start();
+
+    // Blocked user & blocked word must NOT reach ActionBus; valid !cmd must reach ActionBus
+    sourceCb!.onEvent(makeChatEvent('b1', '!alerta hola', 'Nightbot', 'UC_nb'));
+    sourceCb!.onEvent(makeChatEvent('b2', '!alerta groseria', 'GoodUser', 'UC_g'));
+    sourceCb!.onEvent(makeChatEvent('ok1', '!alerta gol', 'GoodUser', 'UC_g'));
+    // Duplicate ID increments stats.deduplicated
+    sourceCb!.onEvent(makeChatEvent('ok1', '!alerta gol', 'GoodUser', 'UC_g'));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(actionEvents).toEqual(['ok1']);
+    expect(runtime.getSnapshot().stats.deduplicated).toBe(1);
+
+    // Pause, enqueue multiple messages from SpamUser and CleanUser, then mute SpamUser
+    await runtime.handleClientMessage({ type: 'pause' });
+    sourceCb!.onEvent(makeChatEvent('s1', 'spam uno', 'SpamUser', 'UC_spam'));
+    sourceCb!.onEvent(makeChatEvent('c1', 'mensaje limpio', 'CleanUser', 'UC_clean'));
+    sourceCb!.onEvent(makeChatEvent('s2', 'spam dos', 'SpamUser', 'UC_spam'));
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Resume so s1 starts playing
+    await runtime.handleClientMessage({ type: 'resume' });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(runtime.getSnapshot().currentSpeech?.item.event.authorName).toBe('SpamUser');
+
+    // Mute SpamUser: adds to blockedUsers, purges s2 from queue, skips active s1
+    await runtime.handleClientMessage({
+      type: 'mute_user',
+      authorName: 'SpamUser',
+      authorId: 'UC_spam',
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    const snap = runtime.getSnapshot();
+    expect(snap.config.filters.blockedUsers).toContain('SpamUser');
+    expect(snap.queue.some((q) => q.event.authorName === 'SpamUser')).toBe(false);
+    expect(snap.currentSpeech?.item.event.id).toBe('c1');
+    expect(wsEvents.some((e) => e.type === 'stop_audio')).toBe(true);
+
+    // player_status emits only when count changes, and snapshot has redacted obs.password
+    runtime.setPlayerCount(1);
+    runtime.setPlayerCount(1);
+    runtime.setPlayerCount(2);
+    const playerStatusMsgs = wsEvents.filter((e) => e.type === 'player_status');
+    expect(playerStatusMsgs).toEqual([
+      { type: 'player_status', payload: { playerCount: 1 } },
+      { type: 'player_status', payload: { playerCount: 2 } },
+    ]);
+    expect((snap.config.obs as Record<string, unknown>).password).toBeUndefined();
+    expect(snap.hasObsPassword).toBe(false);
+
+    await runtime.stop();
+  });
+});
+
+describe('ObsBridge epoch/seq, monitor sync, and exponential backoff', () => {
+  it('avoids redundant SetInputAudioMonitorType, syncs InputAudioMonitorTypeChanged, and validates epoch+seq', async () => {
+    const client = new MockObsClient();
+    client.monitorType = OBS_MONITOR_ONLY;
+
+    const actions: string[] = [];
+    const changes: Array<{ connected: boolean; streamAudio: boolean }> = [];
+    const bridge = new ObsBridge({
+      reconnectMs: 20,
+      clientFactory: () => client,
+    });
+
+    await bridge.start(
+      {
+        enabled: true,
+        url: 'ws://127.0.0.1:4455',
+        password: '',
+        playerInputName: 'YT Chat TTS Player',
+        signalInputName: 'YT Chat TTS Signal',
+        streamAudioEnabled: false,
+      },
+      {
+        onConnectionChange: (connected, streamAudio) => changes.push({ connected, streamAudio }),
+        onHotkeyAction: (action) => actions.push(action),
+      },
+    );
+
+    // GetInputAudioMonitorType matched desiredType -> no redundant SetInputAudioMonitorType
+    expect(client.calls.map((c) => c.type)).toEqual(['GetInputAudioMonitorType']);
+
+    // InputAudioMonitorTypeChanged updates bridge state
+    client.emit('InputAudioMonitorTypeChanged', {
+      inputName: 'YT Chat TTS Player',
+      monitorType: OBS_MONITOR_AND_OUTPUT,
+    });
+    expect(bridge.isStreamAudioEnabled()).toBe(true);
+    expect(changes.at(-1)).toEqual({ connected: true, streamAudio: true });
+
+    // Monotonic epoch + seq handling
+    client.emit('InputSettingsChanged', {
+      inputName: 'YT Chat TTS Signal',
+      inputSettings: { epoch: 'e1', seq: 1, yt_tts_action: 'pause_resume' },
+    });
+    client.emit('InputSettingsChanged', {
+      inputName: 'YT Chat TTS Signal',
+      inputSettings: { epoch: 'e1', seq: 1, yt_tts_action: 'skip' },
+    });
+    client.emit('InputSettingsChanged', {
+      inputName: 'YT Chat TTS Signal',
+      inputSettings: { epoch: 'e2', seq: 1, yt_tts_action: 'clear_queue' },
+    });
+    expect(actions).toEqual(['pause_resume', 'clear_queue']);
+
+    await bridge.stop();
+  });
+
+  it('uses exponential backoff on reconnect failures', async () => {
+    const client = new MockObsClient();
+    client.failConnectCount = 5;
+
+    const bridge = new ObsBridge({
+      reconnectMs: 25,
+      maxReconnectMs: 100,
+      clientFactory: () => client,
+    });
+
+    const timerDelays: number[] = [];
+    const origSetTimeout = globalThis.setTimeout;
+    const spy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((
+      fn: (...args: any[]) => void,
+      ms?: number,
+      ...rest: any[]
+    ) => {
+      if (typeof ms === 'number' && ms >= 25) {
+        timerDelays.push(ms);
+      }
+      return origSetTimeout(fn, 5, ...rest);
+    }) as typeof setTimeout);
+
+    try {
+      await bridge.start(
+        {
+          enabled: true,
+          url: 'ws://127.0.0.1:4455',
+          password: '',
+          playerInputName: 'P',
+          signalInputName: 'S',
+          streamAudioEnabled: false,
+        },
+        {
+          onConnectionChange: () => undefined,
+          onHotkeyAction: () => undefined,
+        },
+      );
+      await new Promise((r) => origSetTimeout(r, 80));
+      await bridge.stop();
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(timerDelays.slice(0, 4)).toEqual([25, 50, 100, 100]);
+  });
+});

@@ -2,17 +2,19 @@ import crypto from 'node:crypto';
 import { ActionBus } from '../shared/action-bus.js';
 import type { ConfigStore } from '../shared/db.js';
 import { RingBuffer } from '../shared/ring-buffer.js';
-import type {
-  ActiveSpeechPayload,
-  AppConfig,
-  AppStats,
-  ChatEvent,
-  ConfigPatch,
-  QueuedSpeechItem,
-  RuntimeSnapshot,
-  SourceStatus,
-  WsClientMessage,
-  WsServerMessage,
+import {
+  redactAppConfig,
+  type ActiveSpeechPayload,
+  type AppConfig,
+  type AppStats,
+  type ChatEvent,
+  type ConfigPatch,
+  type PublicAppConfig,
+  type QueuedSpeechItem,
+  type RuntimeSnapshot,
+  type SourceStatus,
+  type WsClientMessage,
+  type WsServerMessage,
 } from '../shared/schemas.js';
 import { formatSpokenText, MessageFilterPipeline } from '../pipeline/filters.js';
 import { TtsPriorityQueue } from '../pipeline/tts-queue.js';
@@ -60,6 +62,13 @@ export class RuntimeController {
     ttsFallbacks: 0,
   };
 
+  private playbackEpoch = 0;
+  private synthesizingAbort: AbortController | null = null;
+  private synthesizingItem: QueuedSpeechItem | null = null;
+  private stopped = false;
+  private startPromise: Promise<unknown> | null = null;
+  private configMutexChain: Promise<unknown> = Promise.resolve();
+
   constructor(deps: RuntimeControllerDeps) {
     this.configStore = deps.configStore;
     this.chatSource = deps.chatSource;
@@ -81,7 +90,11 @@ export class RuntimeController {
   }
 
   setPlayerCount(count: number): void {
-    this.playerCount = Math.max(0, count);
+    const next = Math.max(0, count);
+    if (next !== this.playerCount) {
+      this.playerCount = next;
+      this.broadcast({ type: 'player_status', payload: { playerCount: this.playerCount } });
+    }
     if (this.playerCount > 0 && this.currentSpeech && this.watchdogTimer === null) {
       this.armWatchdog(this.currentSpeech.item.id);
     }
@@ -96,8 +109,11 @@ export class RuntimeController {
   }
 
   getSnapshot(): RuntimeSnapshot {
+    const publicConfig = redactAppConfig(this.config);
     return {
-      config: this.config,
+      config: publicConfig,
+      hasObsPassword: publicConfig.hasObsPassword,
+      playerCount: this.playerCount,
       sourceStatus: { ...this.sourceStatus },
       queue: this.queue.toArray(),
       isPaused: this.isPaused,
@@ -110,51 +126,85 @@ export class RuntimeController {
   }
 
   async start(): Promise<void> {
-    await this.startObsBridge();
-    await this.startChatSource();
+    this.stopped = false;
+    this.startPromise = Promise.allSettled([this.startObsBridge(), this.startChatSource()]);
+    await this.startPromise;
   }
 
   async stop(): Promise<void> {
+    this.stopped = true;
+    this.playbackEpoch += 1;
+    if (this.synthesizingAbort) {
+      this.synthesizingAbort.abort();
+      this.synthesizingAbort = null;
+      this.synthesizingItem = null;
+    }
     this.clearWatchdog();
     this.currentSpeech = null;
     this.ttsManager.setPinnedAudio(null);
+
+    if (this.startPromise) {
+      await this.startPromise.catch(() => undefined);
+    }
+    await this.configMutexChain.catch(() => undefined);
+
     await this.chatSource.stop();
     await this.obsBridge.stop();
+    await this.ttsManager.dispose?.();
     this.configStore.close();
   }
 
-  async updateConfig(patch: ConfigPatch): Promise<AppConfig> {
-    const prev = this.config;
-    const next = this.configStore.updateConfig(patch);
-    this.config = next;
-    this.queue.setMaxSize(next.tts.maxQueueSize);
+  async updateConfig(patch: ConfigPatch): Promise<PublicAppConfig> {
+    return this.runWithConfigMutex(async () => {
+      if (this.stopped) {
+        return redactAppConfig(this.config);
+      }
+      const prev = this.config;
+      const next = this.configStore.updateConfig(patch);
+      this.config = next;
+      this.queue.setMaxSize(next.tts.maxQueueSize);
 
-    const obsChanged =
-      prev.obs.enabled !== next.obs.enabled ||
-      prev.obs.url !== next.obs.url ||
-      prev.obs.password !== next.obs.password ||
-      prev.obs.playerInputName !== next.obs.playerInputName ||
-      prev.obs.signalInputName !== next.obs.signalInputName;
+      const obsChanged =
+        prev.obs.enabled !== next.obs.enabled ||
+        prev.obs.url !== next.obs.url ||
+        prev.obs.password !== next.obs.password ||
+        prev.obs.playerInputName !== next.obs.playerInputName ||
+        prev.obs.signalInputName !== next.obs.signalInputName;
 
-    if (obsChanged) {
-      await this.startObsBridge();
-    } else if (prev.obs.streamAudioEnabled !== next.obs.streamAudioEnabled) {
-      await this.obsBridge.setStreamAudioEnabled(next.obs.streamAudioEnabled);
-    }
+      if (obsChanged) {
+        await this.startObsBridge();
+      } else if (prev.obs.streamAudioEnabled !== next.obs.streamAudioEnabled) {
+        await this.obsBridge.setStreamAudioEnabled(next.obs.streamAudioEnabled);
+      }
 
-    const sourceChanged = prev.target !== next.target || prev.sourceMode !== next.sourceMode;
-    if (sourceChanged) {
-      await this.startChatSource();
-    }
+      const sourceChanged = prev.target !== next.target || prev.sourceMode !== next.sourceMode;
+      if (sourceChanged) {
+        await this.startChatSource();
+      }
 
-    if (!next.tts.enabled && this.currentSpeech) {
-      this.skipCurrent();
-    } else if (next.tts.enabled && !this.isPaused && !this.currentSpeech) {
-      void this.advancePlayback();
-    }
+      if (!next.tts.enabled) {
+        if (this.synthesizingItem) {
+          const item = this.synthesizingItem;
+          this.playbackEpoch += 1;
+          this.synthesizingAbort?.abort();
+          this.synthesizingAbort = null;
+          this.synthesizingItem = null;
+          this.queue.prepend(item);
+          this.broadcast({
+            type: 'queue_update',
+            payload: { queue: this.queue.toArray(), isPaused: this.isPaused },
+          });
+        }
+        if (this.currentSpeech) {
+          this.skipCurrent();
+        }
+      } else if (next.tts.enabled && !this.isPaused && !this.currentSpeech) {
+        void this.advancePlayback();
+      }
 
-    this.broadcast({ type: 'snapshot', payload: this.getSnapshot() });
-    return next;
+      this.broadcast({ type: 'snapshot', payload: this.getSnapshot() });
+      return redactAppConfig(next);
+    });
   }
 
   async handleClientMessage(msg: WsClientMessage): Promise<void> {
@@ -186,6 +236,9 @@ export class RuntimeController {
       case 'playback_error':
         this.completePlayback(msg.itemId, true, msg.reason);
         break;
+      case 'mute_user':
+        await this.handleMuteUser(msg.authorName, msg.authorId);
+        break;
     }
   }
 
@@ -208,10 +261,75 @@ export class RuntimeController {
     await this.enqueueEventDirect(testEvent, clean);
   }
 
+  private runWithConfigMutex<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.configMutexChain.then(fn, fn);
+    this.configMutexChain = next.then(
+      () => {},
+      () => {},
+    );
+    return next;
+  }
+
+  private async handleMuteUser(authorName: string, authorId?: string): Promise<void> {
+    const normTarget = authorName.trim().toLowerCase();
+    const alreadyBlocked = this.config.filters.blockedUsers.some(
+      (u) => u.trim().toLowerCase() === normTarget,
+    );
+    if (!alreadyBlocked) {
+      const updatedBlocked = [...this.config.filters.blockedUsers, authorName.trim()];
+      await this.updateConfig({ filters: { blockedUsers: updatedBlocked } });
+    }
+
+    const removed = this.queue.removeByUser(authorName, authorId);
+    for (const item of removed) {
+      const existing = this.recentMessages.toArray().findLast((e) => e.event.id === item.event.id);
+      if (existing) {
+        existing.status = 'filtered';
+        existing.reason = 'blocked_user';
+        this.broadcast({ type: 'chat_message', payload: existing });
+      }
+    }
+
+    this.broadcast({
+      type: 'queue_update',
+      payload: { queue: this.queue.toArray(), isPaused: this.isPaused },
+    });
+
+    const matchesUser = (event: ChatEvent): boolean => {
+      if (normTarget && event.authorName.trim().toLowerCase() === normTarget) {
+        return true;
+      }
+      if (
+        authorId &&
+        event.authorId &&
+        event.authorId.trim().toLowerCase() === authorId.trim().toLowerCase()
+      ) {
+        return true;
+      }
+      return false;
+    };
+
+    if (this.currentSpeech && matchesUser(this.currentSpeech.item.event)) {
+      this.skipCurrent(this.currentSpeech.item.id);
+    } else if (this.synthesizingItem && matchesUser(this.synthesizingItem.event)) {
+      const mutedEvent = this.synthesizingItem.event;
+      this.skipCurrent(this.synthesizingItem.id);
+      this.recordAndBroadcastMessage({
+        event: mutedEvent,
+        status: 'filtered',
+        reason: 'blocked_user',
+      });
+    }
+  }
+
   private async startChatSource(): Promise<void> {
     await this.chatSource.start(this.config.target, this.config.sourceMode, {
       onEvent: (event) => {
         void this.onIncomingEvent(event);
+      },
+      onDuplicate: () => {
+        this.stats.deduplicated += 1;
+        this.broadcast({ type: 'stats_update', payload: { ...this.stats } });
       },
       onStatus: (status) => {
         this.sourceStatus = status;
@@ -229,6 +347,16 @@ export class RuntimeController {
   private async startObsBridge(): Promise<void> {
     await this.obsBridge.start(this.config.obs, {
       onConnectionChange: (connected, streamAudio) => {
+        if (!this.stopped && connected && this.config.obs.streamAudioEnabled !== streamAudio) {
+          void this.runWithConfigMutex(async () => {
+            if (this.stopped || this.config.obs.streamAudioEnabled === streamAudio) {
+              return;
+            }
+            this.config = this.configStore.updateConfig({
+              obs: { streamAudioEnabled: streamAudio },
+            });
+          });
+        }
         this.broadcast({ type: 'obs_status', payload: { connected, streamAudio } });
       },
       onHotkeyAction: (action) => {
@@ -258,31 +386,39 @@ export class RuntimeController {
   }
 
   private async setStreamAudio(enabled: boolean): Promise<void> {
-    this.config = this.configStore.updateConfig({ obs: { streamAudioEnabled: enabled } });
-    await this.obsBridge.setStreamAudioEnabled(enabled);
-    this.broadcast({
-      type: 'obs_status',
-      payload: {
-        connected: this.obsBridge.isConnected(),
-        streamAudio: this.obsBridge.isStreamAudioEnabled(),
-      },
-    });
-    this.broadcast({
-      type: 'toast',
-      payload: {
-        level: 'info',
-        message: enabled
-          ? 'Audio de TTS habilitado también en el directo (OBS Monitor & Output)'
-          : 'Audio de TTS privado solo en audífonos (OBS Monitor Only)',
-      },
+    return this.runWithConfigMutex(async () => {
+      if (this.stopped) {
+        return;
+      }
+      this.config = this.configStore.updateConfig({ obs: { streamAudioEnabled: enabled } });
+      await this.obsBridge.setStreamAudioEnabled(enabled);
+      this.broadcast({
+        type: 'obs_status',
+        payload: {
+          connected: this.obsBridge.isConnected(),
+          streamAudio: this.obsBridge.isStreamAudioEnabled(),
+        },
+      });
+      this.broadcast({
+        type: 'toast',
+        payload: {
+          level: 'info',
+          message: enabled
+            ? 'Audio de TTS habilitado también en el directo (OBS Monitor & Output)'
+            : 'Audio de TTS privado solo en audífonos (OBS Monitor Only)',
+        },
+      });
     });
   }
 
   private async onIncomingEvent(event: ChatEvent): Promise<void> {
     this.stats.received += 1;
-    void this.actionBus.dispatch(event);
-
     const decision = this.filterPipeline.evaluate(event, this.config.filters);
+
+    if (decision.allowed || decision.reason === 'bot_command') {
+      void this.actionBus.dispatch(event);
+    }
+
     if (!decision.allowed) {
       this.stats.filtered += 1;
       this.recordAndBroadcastMessage({ event, status: 'filtered', reason: decision.reason });
@@ -332,6 +468,16 @@ export class RuntimeController {
 
   private setPaused(paused: boolean): void {
     this.isPaused = paused;
+    if (paused) {
+      if (this.synthesizingItem) {
+        const item = this.synthesizingItem;
+        this.playbackEpoch += 1;
+        this.synthesizingAbort?.abort();
+        this.synthesizingAbort = null;
+        this.synthesizingItem = null;
+        this.queue.prepend(item);
+      }
+    }
     this.broadcast({
       type: 'queue_update',
       payload: { queue: this.queue.toArray(), isPaused: this.isPaused },
@@ -342,22 +488,49 @@ export class RuntimeController {
   }
 
   private skipCurrent(itemId?: string): void {
-    if (!this.currentSpeech) {
+    if (this.currentSpeech) {
+      if (itemId && this.currentSpeech.item.id !== itemId) {
+        return;
+      }
+      const skippedId = this.currentSpeech.item.id;
+      this.clearWatchdog();
+      this.currentSpeech = null;
+      this.ttsManager.setPinnedAudio(null);
+      this.broadcast({ type: 'stop_audio', payload: { itemId: skippedId } });
+      void this.advancePlayback();
       return;
     }
-    if (itemId && this.currentSpeech.item.id !== itemId) {
-      return;
+
+    if (this.synthesizingItem) {
+      if (itemId && this.synthesizingItem.id !== itemId) {
+        return;
+      }
+      const skipped = this.synthesizingItem;
+      this.playbackEpoch += 1;
+      this.synthesizingAbort?.abort();
+      this.synthesizingAbort = null;
+      this.synthesizingItem = null;
+      this.recordAndBroadcastMessage({
+        event: skipped.event,
+        status: 'dropped',
+        reason: 'skipped',
+      });
+      this.broadcast({
+        type: 'queue_update',
+        payload: { queue: this.queue.toArray(), isPaused: this.isPaused },
+      });
+      void this.advancePlayback();
     }
-    const skippedId = this.currentSpeech.item.id;
-    this.clearWatchdog();
-    this.currentSpeech = null;
-    this.ttsManager.setPinnedAudio(null);
-    this.broadcast({ type: 'stop_audio', payload: { itemId: skippedId } });
-    void this.advancePlayback();
   }
 
   private clearQueue(): void {
     this.queue.clear();
+    if (this.synthesizingItem) {
+      this.playbackEpoch += 1;
+      this.synthesizingAbort?.abort();
+      this.synthesizingAbort = null;
+      this.synthesizingItem = null;
+    }
     if (this.currentSpeech) {
       this.clearWatchdog();
       const currentId = this.currentSpeech.item.id;
@@ -397,7 +570,13 @@ export class RuntimeController {
   }
 
   private async advancePlayback(): Promise<void> {
-    if (this.advancing || this.isPaused || this.currentSpeech || !this.config.tts.enabled) {
+    if (
+      this.advancing ||
+      this.isPaused ||
+      this.currentSpeech ||
+      !this.config.tts.enabled ||
+      this.stopped
+    ) {
       return;
     }
 
@@ -407,27 +586,35 @@ export class RuntimeController {
     }
 
     this.advancing = true;
+    const currentEpoch = ++this.playbackEpoch;
+    const abortController = new AbortController();
+    this.synthesizingAbort = abortController;
+    this.synthesizingItem = next;
+
     this.broadcast({
       type: 'queue_update',
       payload: { queue: this.queue.toArray(), isPaused: this.isPaused },
     });
 
     try {
-      const synth = await this.ttsManager.synthesize(next.spokenText, this.config.tts);
+      const synth = await this.ttsManager.synthesize(next.spokenText, this.config.tts, {
+        signal: abortController.signal,
+      });
+
+      if (
+        this.stopped ||
+        this.playbackEpoch !== currentEpoch ||
+        this.isPaused ||
+        !this.config.tts.enabled
+      ) {
+        return;
+      }
+
       if (synth.cacheHit) {
         this.stats.cacheHits += 1;
       }
       if (synth.usedFallback) {
         this.stats.ttsFallbacks += 1;
-      }
-
-      if (this.isPaused) {
-        this.queue.enqueue(next);
-        this.broadcast({
-          type: 'queue_update',
-          payload: { queue: this.queue.toArray(), isPaused: this.isPaused },
-        });
-        return;
       }
 
       this.ttsManager.setPinnedAudio(synth.audioId);
@@ -445,6 +632,16 @@ export class RuntimeController {
         this.armWatchdog(next.id);
       }
     } catch (err) {
+      if (
+        this.stopped ||
+        this.playbackEpoch !== currentEpoch ||
+        this.isPaused ||
+        !this.config.tts.enabled ||
+        abortController.signal.aborted
+      ) {
+        return;
+      }
+
       const reason = err instanceof Error ? err.message : String(err);
       this.recordAndBroadcastMessage({ event: next.event, status: 'error', reason });
       this.broadcast({
@@ -452,8 +649,18 @@ export class RuntimeController {
         payload: { level: 'error', message: `TTS error: ${reason}` },
       });
     } finally {
+      if (this.synthesizingAbort === abortController) {
+        this.synthesizingAbort = null;
+        this.synthesizingItem = null;
+      }
       this.advancing = false;
-      if (!this.currentSpeech && !this.isPaused && this.queue.size > 0) {
+      if (
+        !this.stopped &&
+        !this.currentSpeech &&
+        !this.isPaused &&
+        this.config.tts.enabled &&
+        this.queue.size > 0
+      ) {
         void this.advancePlayback();
       }
     }
@@ -477,8 +684,15 @@ export class RuntimeController {
   }
 
   private recordAndBroadcastMessage(entry: RuntimeSnapshot['recentMessages'][number]): void {
-    this.recentMessages.push(entry);
-    this.broadcast({ type: 'chat_message', payload: entry });
+    const existing = this.recentMessages.toArray().findLast((e) => e.event.id === entry.event.id);
+    if (existing) {
+      existing.status = entry.status;
+      existing.reason = entry.reason;
+      existing.event = entry.event;
+    } else {
+      this.recentMessages.push(entry);
+    }
+    this.broadcast({ type: 'chat_message', payload: existing ?? entry });
     this.broadcast({ type: 'stats_update', payload: { ...this.stats } });
   }
 

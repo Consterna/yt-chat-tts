@@ -91,16 +91,72 @@ describe('MessageFilterPipeline', () => {
     expect(normal).toBe('Ana dice: buenas tardes');
     expect(sc).toBe('Luis donó $10 USD: sigue así');
   });
+
+  it('prevents $-pattern corruption and placeholder injection in templates', () => {
+    const pipeline = new MessageFilterPipeline();
+    expect(pipeline).toBeDefined();
+    const out = formatSpokenText(
+      makeEvent({
+        authorName: '{text} $&',
+        kind: 'superchat',
+        amountDisplay: '$$10 $1',
+      }),
+      "$' hola",
+      defaultTts,
+    );
+    expect(out).toBe("{text} $& donó $$10 $1: $' hola");
+  });
+
+  it('checks blockedWords before ignoreBotCommands and respects mutated filter arrays', () => {
+    const pipeline = new MessageFilterPipeline();
+    const filters = FilterSettingsSchema.parse({ blockedWords: ['prohibida'] });
+
+    expect(
+      pipeline.evaluate(makeEvent({ text: '!alerta palabra PROHIBIDA aquí' }), filters),
+    ).toEqual({
+      allowed: false,
+      reason: 'blocked_word',
+    });
+
+    filters.blockedUsers.push('TrollUser');
+    expect(
+      pipeline.evaluate(makeEvent({ authorName: 'trolluser', text: 'hola' }), filters),
+    ).toEqual({
+      allowed: false,
+      reason: 'blocked_user',
+    });
+  });
+
+  it('uses Intl.Segmenter to count compound emojis accurately without stripping © ® ™ or digits', () => {
+    const pipeline = new MessageFilterPipeline();
+    const res = pipeline.evaluate(
+      makeEvent({
+        text: '© ® ™ 1 # * 👨‍👩‍👧‍👦 👍🏽 🇨🇴 ❤ ⚠ 1️⃣ extra',
+      }),
+      FilterSettingsSchema.parse({ maxEmojiCount: 3 }),
+      1_000,
+    );
+
+    expect(res.allowed).toBe(true);
+    if (res.allowed) {
+      expect(res.sanitizedText).toBe('© ® ™ 1 # * 👨‍👩‍👧‍👦 👍🏽 🇨🇴 extra');
+    }
+  });
 });
 
 describe('TtsPriorityQueue', () => {
-  function item(id: string, priority: QueuedSpeechItem['priority']): QueuedSpeechItem {
+  function item(
+    id: string,
+    priority: QueuedSpeechItem['priority'],
+    authorName = 'Viewer',
+    authorId = 'UC_user',
+  ): QueuedSpeechItem {
     return {
       id,
       priority,
       spokenText: id,
       enqueuedAt: Date.now(),
-      event: makeEvent({ id, priority }),
+      event: makeEvent({ id, priority, authorName, authorId }),
     };
   }
 
@@ -130,5 +186,24 @@ describe('TtsPriorityQueue', () => {
     expect(res.accepted).toBe(true);
     expect(res.droppedItem?.id).toBe('normal-old');
     expect(q.toArray().map((x) => x.id)).toEqual(['sc-urgent', 'member-1', 'normal-new']);
+  });
+
+  it('prepends interrupted items to the front of their tier and removes muted users', () => {
+    const q = new TtsPriorityQueue(4);
+    q.enqueue(item('n1', 'normal', 'Alice', 'UC_a'));
+    q.enqueue(item('n2', 'normal', 'Bob', 'UC_b'));
+    q.enqueue(item('m1', 'member', 'Alice', 'UC_a'));
+
+    const prep = q.prepend(item('n0', 'normal', 'Carol', 'UC_c'));
+    expect(prep.accepted).toBe(true);
+    expect(q.toArray().map((x) => x.id)).toEqual(['m1', 'n0', 'n1', 'n2']);
+
+    const removed = q.removeByUser('alice');
+    expect(removed.map((x) => x.id)).toEqual(['m1', 'n1']);
+    expect(q.toArray().map((x) => x.id)).toEqual(['n0', 'n2']);
+
+    const removedById = q.removeByUser('unknown', 'UC_b');
+    expect(removedById.map((x) => x.id)).toEqual(['n2']);
+    expect(q.toArray().map((x) => x.id)).toEqual(['n0']);
   });
 });

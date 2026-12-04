@@ -144,8 +144,8 @@ describe('Server + Runtime + OBS integration', () => {
     const h = await createHarness();
     try {
       expect(h.obsClient.calls.at(-1)).toEqual({
-        type: 'SetInputAudioMonitorType',
-        data: { inputName: 'YT Chat TTS Player', monitorType: OBS_MONITOR_ONLY },
+        type: 'GetInputAudioMonitorType',
+        data: { inputName: 'YT Chat TTS Player' },
       });
 
       const toggleRes = await h.app.inject({

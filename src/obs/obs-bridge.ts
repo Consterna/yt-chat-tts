@@ -22,9 +22,14 @@ export interface ObsClientLike {
     requestData: { inputName: string },
   ): Promise<{ monitorType: string }>;
   on(event: 'ConnectionClosed', listener: () => void): unknown;
+  on(event: 'ConnectionError', listener: (err: unknown) => void): unknown;
   on(
     event: 'InputSettingsChanged',
     listener: (data: { inputName: string; inputSettings: Record<string, unknown> }) => void,
+  ): unknown;
+  on(
+    event: 'InputAudioMonitorTypeChanged',
+    listener: (data: { inputName: string; monitorType: string }) => void,
   ): unknown;
   removeAllListeners(): unknown;
 }
@@ -37,6 +42,7 @@ export interface ObsBridgeCallbacks {
 
 export interface ObsBridgeOptions {
   reconnectMs?: number;
+  maxReconnectMs?: number;
   clientFactory?: () => ObsClientLike;
 }
 
@@ -48,20 +54,25 @@ const VALID_ACTIONS = new Set<ObsHotkeyAction>([
 ]);
 
 export class ObsBridge {
-  private readonly reconnectMs: number;
+  private readonly baseReconnectMs: number;
+  private readonly maxReconnectMs: number;
   private readonly clientFactory: () => ObsClientLike;
 
   private client: ObsClientLike | null = null;
   private settings: ObsSettings | null = null;
   private callbacks: ObsBridgeCallbacks | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectAttempts = 0;
   private connected = false;
   private streamAudio = false;
+  private lastSignalEpoch: string | null = null;
   private lastSignalSeq = -1;
+  private connecting = false;
   private stopped = true;
 
   constructor(options: ObsBridgeOptions = {}) {
-    this.reconnectMs = options.reconnectMs ?? 8_000;
+    this.baseReconnectMs = options.reconnectMs ?? 8_000;
+    this.maxReconnectMs = options.maxReconnectMs ?? 60_000;
     this.clientFactory =
       options.clientFactory ?? (() => new OBSWebSocket() as unknown as ObsClientLike);
   }
@@ -80,7 +91,9 @@ export class ObsBridge {
     this.settings = settings;
     this.callbacks = callbacks;
     this.streamAudio = settings.streamAudioEnabled;
+    this.lastSignalEpoch = null;
     this.lastSignalSeq = -1;
+    this.reconnectAttempts = 0;
 
     if (!settings.enabled) {
       this.callbacks.onConnectionChange(false, this.streamAudio);
@@ -92,7 +105,9 @@ export class ObsBridge {
 
   async stop(): Promise<void> {
     this.stopped = true;
+    this.connecting = false;
     this.clearReconnectTimer();
+    this.reconnectAttempts = 0;
     this.connected = false;
     if (this.client) {
       try {
@@ -153,9 +168,24 @@ export class ObsBridge {
 
     const client = this.clientFactory();
     this.client = client;
+    this.connecting = true;
 
     client.on('ConnectionClosed', () => {
+      if (this.stopped || this.connecting) {
+        return;
+      }
+      this.connected = false;
+      this.callbacks?.onConnectionChange(false, this.streamAudio);
+      this.scheduleReconnect();
+    });
+
+    client.on('ConnectionError', (err) => {
       if (this.stopped) {
+        return;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      this.callbacks?.onLog?.('warn', `Error de conexión con OBS WebSocket: ${msg}`);
+      if (this.connecting) {
         return;
       }
       this.connected = false;
@@ -170,10 +200,18 @@ export class ObsBridge {
       if (data.inputName !== this.settings.signalInputName) {
         return;
       }
+      const epochRaw = data.inputSettings['epoch'];
+      const epoch = typeof epochRaw === 'string' ? epochRaw : String(epochRaw ?? '');
       const seqRaw = data.inputSettings['seq'];
       const actionRaw = data.inputSettings['yt_tts_action'];
       const seq = typeof seqRaw === 'number' ? seqRaw : Number(seqRaw);
-      if (Number.isFinite(seq) && seq === this.lastSignalSeq) {
+
+      if (epoch && epoch !== this.lastSignalEpoch) {
+        this.lastSignalEpoch = epoch;
+        this.lastSignalSeq = -1;
+      }
+
+      if (Number.isFinite(seq) && seq <= this.lastSignalSeq) {
         return;
       }
       if (Number.isFinite(seq)) {
@@ -184,20 +222,38 @@ export class ObsBridge {
       }
     });
 
+    client.on('InputAudioMonitorTypeChanged', (data) => {
+      if (this.stopped || !this.settings) {
+        return;
+      }
+      if (data.inputName !== this.settings.playerInputName) {
+        return;
+      }
+      this.streamAudio = data.monitorType === OBS_MONITOR_AND_OUTPUT;
+      if (this.settings) {
+        this.settings = { ...this.settings, streamAudioEnabled: this.streamAudio };
+      }
+      this.callbacks?.onConnectionChange(true, this.streamAudio);
+    });
+
     try {
       await client.connect(this.settings.url, this.settings.password || undefined, {
         eventSubscriptions: EventSubscription.Inputs,
       });
       if (this.stopped) {
+        this.connecting = false;
         await client.disconnect().catch(() => undefined);
         return;
       }
 
+      this.connecting = false;
       this.connected = true;
+      this.reconnectAttempts = 0;
       await this.syncMonitorTypeOnConnect(client, this.settings);
       this.callbacks?.onConnectionChange(true, this.streamAudio);
       this.callbacks?.onLog?.('info', `Conectado a OBS WebSocket (${this.settings.url})`);
     } catch {
+      this.connecting = false;
       if (this.stopped) {
         return;
       }
@@ -211,19 +267,30 @@ export class ObsBridge {
     client: ObsClientLike,
     settings: ObsSettings,
   ): Promise<void> {
+    const desiredType = this.streamAudio ? OBS_MONITOR_AND_OUTPUT : OBS_MONITOR_ONLY;
     try {
-      const targetType = this.streamAudio ? OBS_MONITOR_AND_OUTPUT : OBS_MONITOR_ONLY;
-      await client.call('SetInputAudioMonitorType', {
+      const current = await client.call('GetInputAudioMonitorType', {
         inputName: settings.playerInputName,
-        monitorType: targetType,
       });
-    } catch (err) {
-      // Fallback: inspect if input exists cleanly without aborting OBS connection
-      const msg = err instanceof Error ? err.message : String(err);
-      this.callbacks?.onLog?.(
-        'warn',
-        `OBS conectado, pero la fuente "${settings.playerInputName}" aún no existe o no tiene monitoreo: ${msg}`,
-      );
+      if (current?.monitorType !== desiredType) {
+        await client.call('SetInputAudioMonitorType', {
+          inputName: settings.playerInputName,
+          monitorType: desiredType,
+        });
+      }
+    } catch {
+      try {
+        await client.call('SetInputAudioMonitorType', {
+          inputName: settings.playerInputName,
+          monitorType: desiredType,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.callbacks?.onLog?.(
+          'warn',
+          `OBS conectado, pero la fuente "${settings.playerInputName}" aún no existe o no tiene monitoreo: ${msg}`,
+        );
+      }
     }
   }
 
@@ -231,10 +298,15 @@ export class ObsBridge {
     if (this.stopped || this.reconnectTimer !== null) {
       return;
     }
+    const delay = Math.min(
+      this.maxReconnectMs,
+      this.baseReconnectMs * Math.pow(2, this.reconnectAttempts),
+    );
+    this.reconnectAttempts += 1;
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       void this.connectOnce();
-    }, this.reconnectMs);
+    }, delay);
   }
 
   private clearReconnectTimer(): void {
