@@ -86,7 +86,7 @@ export const ObsSettingsPatchSchema = ObsSettingsSchema.partial().extend({
 });
 export type ObsSettingsPatch = z.infer<typeof ObsSettingsPatchSchema>;
 
-export type PublicObsSettings = Omit<ObsSettings, 'password'>;
+export type PublicObsSettings = Omit<ObsSettings, 'password'> & { password?: never };
 export type PublicAppConfig = Omit<AppConfig, 'obs'> & {
   obs: PublicObsSettings;
   hasObsPassword: boolean;
@@ -164,9 +164,9 @@ export interface AppStats {
 }
 
 export interface RuntimeSnapshot {
-  config: AppConfig | PublicAppConfig;
-  hasObsPassword?: boolean;
-  playerCount?: number;
+  config: PublicAppConfig;
+  hasObsPassword: boolean;
+  playerCount: number;
   sourceStatus: SourceStatus;
   queue: QueuedSpeechItem[];
   isPaused: boolean;
