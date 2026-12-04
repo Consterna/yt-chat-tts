@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events';
+import net from 'node:net';
 import { describe, expect, it } from 'vitest';
 import {
   OBS_MONITOR_AND_OUTPUT,
@@ -13,6 +14,19 @@ import { HybridChatSource } from '../src/sources/hybrid-source.js';
 import type { ChatSource, SourceCallbacks } from '../src/sources/types.js';
 import type { TtsProvider } from '../src/tts/edge-tts-provider.js';
 import { TtsManager } from '../src/tts/tts-manager.js';
+
+interface NativeWebSocket {
+  readyState: number;
+  onopen: (() => void) | null;
+  onmessage: ((ev: { data: unknown }) => void) | null;
+  onerror: ((ev: unknown) => void) | null;
+  onclose: (() => void) | null;
+  send(data: string): void;
+  close(): void;
+}
+
+const NativeWS = (globalThis as unknown as { WebSocket: new (url: string) => NativeWebSocket })
+  .WebSocket;
 
 class FakeObsClient extends EventEmitter implements ObsClientLike {
   calls: Array<{ type: string; data: unknown }> = [];
@@ -29,7 +43,7 @@ class FakeObsClient extends EventEmitter implements ObsClientLike {
 }
 
 describe('Server + Runtime + OBS integration', () => {
-  async function createHarness() {
+  async function createHarness(options?: { obsPassword?: string; heartbeatIntervalMs?: number }) {
     let sourceCb: SourceCallbacks | null = null;
     const fakeSource: ChatSource = {
       name: 'mock',
@@ -67,7 +81,11 @@ describe('Server + Runtime + OBS integration', () => {
 
     const configStore = new ConfigStore({
       dbPath: ':memory:',
-      envDefaults: { target: 'mock', sourceMode: 'mock' },
+      envDefaults: {
+        target: 'mock',
+        sourceMode: 'mock',
+        obs: { password: options?.obsPassword ?? '' },
+      },
     });
     const chatSource = new HybridChatSource({ mockFactory: () => fakeSource });
     const ttsManager = new TtsManager({ edgeProvider });
@@ -78,21 +96,25 @@ describe('Server + Runtime + OBS integration', () => {
       ttsManager,
       obsBridge,
     });
-    const app = await buildServer({ runtime });
+    const app = await buildServer({
+      runtime,
+      heartbeatIntervalMs: options?.heartbeatIntervalMs,
+    });
     await runtime.start();
 
     return {
       app,
+      configStore,
       runtime,
       obsClient,
-      emitChat: (text: string, id = 'c1') =>
+      emitChat: (text: string, id = 'c1', authorName = 'Tester', authorId = 'UC_test') =>
         sourceCb?.onEvent({
           id,
           source: 'mock',
           kind: 'text',
           priority: 'normal',
-          authorId: 'UC_test',
-          authorName: 'Tester',
+          authorId,
+          authorName,
           isOwner: false,
           isModerator: false,
           isMember: false,
@@ -110,7 +132,17 @@ describe('Server + Runtime + OBS integration', () => {
       expect(healthRes.statusCode).toBe(200);
       expect(healthRes.headers['x-content-type-options']).toBe('nosniff');
       expect(healthRes.headers['cross-origin-resource-policy']).toBe('same-origin');
-      expect(healthRes.json()).toMatchObject({ ok: true, obsConnected: true });
+      const csp = String(healthRes.headers['content-security-policy'] ?? '');
+      expect(csp).toContain("script-src 'self'");
+      expect(csp).toContain("style-src 'self'");
+      expect(csp).not.toContain("'unsafe-inline'");
+      expect(healthRes.json()).toMatchObject({ ok: true, obsConnected: true, playerCount: 0 });
+
+      const invalidAudioRes = await h.app.inject({ method: 'GET', url: '/api/audio/bad..id' });
+      expect(invalidAudioRes.statusCode).toBe(400);
+
+      const shortAudioRes = await h.app.inject({ method: 'GET', url: '/api/audio/abc123' });
+      expect(shortAudioRes.statusCode).toBe(400);
 
       const badPatch = await h.app.inject({
         method: 'PATCH',
@@ -181,6 +213,167 @@ describe('Server + Runtime + OBS integration', () => {
       await new Promise((r) => setTimeout(r, 20));
       expect(h.runtime.getSnapshot().isPaused).toBe(false);
     } finally {
+      await h.app.close();
+      await h.runtime.stop();
+    }
+  });
+
+  it('redacts obs.password in GET /api/state and PATCH /api/config while preserving or clearing explicitly', async () => {
+    const h = await createHarness({ obsPassword: 'super-secret-password' });
+    try {
+      const stateRes = await h.app.inject({ method: 'GET', url: '/api/state' });
+      expect(stateRes.statusCode).toBe(200);
+      const stateJson = stateRes.json();
+      expect(stateJson.hasObsPassword).toBe(true);
+      expect(stateJson.config.hasObsPassword).toBe(true);
+      expect('password' in stateJson.config.obs).toBe(false);
+
+      // Sending empty password must preserve existing password in DB
+      const patchKeepRes = await h.app.inject({
+        method: 'PATCH',
+        url: '/api/config',
+        payload: { obs: { host: '127.0.0.1', password: '' } },
+      });
+      expect(patchKeepRes.statusCode).toBe(200);
+      const patchKeepJson = patchKeepRes.json();
+      expect(patchKeepJson.hasObsPassword).toBe(true);
+      expect('password' in patchKeepJson.obs).toBe(false);
+      expect(h.configStore.getConfig().obs.password).toBe('super-secret-password');
+
+      // Explicit clearPassword clears stored secret
+      const patchClearRes = await h.app.inject({
+        method: 'PATCH',
+        url: '/api/config',
+        payload: { obs: { clearPassword: true } },
+      });
+      expect(patchClearRes.statusCode).toBe(200);
+      const patchClearJson = patchClearRes.json();
+      expect(patchClearJson.hasObsPassword).toBe(false);
+      expect('password' in patchClearJson.obs).toBe(false);
+      expect(h.configStore.getConfig().obs.password).toBe('');
+    } finally {
+      await h.app.close();
+      await h.runtime.stop();
+    }
+  });
+
+  it('mutes a user via POST /api/control/mute_user and rejects missing authorName', async () => {
+    const h = await createHarness();
+    try {
+      const invalidRes = await h.app.inject({
+        method: 'POST',
+        url: '/api/control/mute_user',
+        payload: {},
+      });
+      expect(invalidRes.statusCode).toBe(400);
+
+      h.emitChat('spam message from troll', 'c-troll-1', 'TrollUser', 'UC_troll');
+      const muteRes = await h.app.inject({
+        method: 'POST',
+        url: '/api/control/mute_user',
+        payload: { authorName: 'TrollUser', authorId: 'UC_troll' },
+      });
+      expect(muteRes.statusCode).toBe(200);
+
+      const stateRes = await h.app.inject({ method: 'GET', url: '/api/state' });
+      const blocked: string[] = stateRes.json().config.filters.blockedUsers;
+      expect(blocked).toContain('TrollUser');
+      expect(h.runtime.getSnapshot().queue.some((q) => q.event.authorName === 'TrollUser')).toBe(
+        false,
+      );
+    } finally {
+      await h.app.close();
+      await h.runtime.stop();
+    }
+  });
+
+  it('broadcasts player_status, InputAudioMonitorTypeChanged sync, and cleans up stale/broken WebSockets safely', async () => {
+    const h = await createHarness({ heartbeatIntervalMs: 45 });
+    const address = await h.app.listen({ port: 0, host: '127.0.0.1' });
+    const baseUrl = address.replace(/^http/, 'ws');
+    const port = Number(new URL(address).port);
+
+    const dockMessages: Array<{ type: string; payload?: any }> = [];
+    let dockWs: NativeWebSocket | null = null;
+    let playerWs: NativeWebSocket | null = null;
+    let rawSocket: net.Socket | null = null;
+
+    try {
+      dockWs = await new Promise<NativeWebSocket>((resolve, reject) => {
+        const ws = new NativeWS(`${baseUrl}/ws?role=dock`);
+        ws.onmessage = (ev) => {
+          dockMessages.push(JSON.parse(String(ev.data)) as { type: string; payload?: any });
+        };
+        ws.onopen = () => resolve(ws);
+        ws.onerror = (err) => reject(err);
+      });
+
+      await expect.poll(() => dockMessages.some((m) => m.type === 'snapshot')).toBe(true);
+
+      // Malformed WS frames must not crash the server
+      dockWs.send('{not-valid-json');
+
+      playerWs = await new Promise<NativeWebSocket>((resolve, reject) => {
+        const ws = new NativeWS(`${baseUrl}/ws?role=player`);
+        ws.onopen = () => resolve(ws);
+        ws.onerror = (err) => reject(err);
+      });
+
+      await expect
+        .poll(() =>
+          dockMessages.some((m) => m.type === 'player_status' && m.payload?.playerCount === 1),
+        )
+        .toBe(true);
+
+      // OBS external change to Monitor & Output syncs over WS obs_status
+      h.obsClient.emit('InputAudioMonitorTypeChanged', {
+        inputName: 'YT Chat TTS Player',
+        monitorType: OBS_MONITOR_AND_OUTPUT,
+      });
+      await expect
+        .poll(() =>
+          dockMessages.some(
+            (m) =>
+              m.type === 'obs_status' &&
+              m.payload?.connected === true &&
+              m.payload?.streamAudio === true,
+          ),
+        )
+        .toBe(true);
+
+      // Connect a raw RFC 6455 player socket that never answers ping frames -> heartbeat drops it
+      rawSocket = await new Promise<net.Socket>((resolve, reject) => {
+        const sock = net.createConnection({ port, host: '127.0.0.1' }, () => {
+          sock.write(
+            'GET /ws?role=player HTTP/1.1\r\n' +
+              'Host: 127.0.0.1\r\n' +
+              'Upgrade: websocket\r\n' +
+              'Connection: Upgrade\r\n' +
+              'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n' +
+              'Sec-WebSocket-Version: 13\r\n\r\n',
+          );
+        });
+        sock.once('data', (chunk) => {
+          if (chunk.toString('utf8').includes('101 Switching Protocols')) {
+            resolve(sock);
+          } else {
+            reject(new Error('Raw WS handshake failed'));
+          }
+        });
+        sock.once('error', reject);
+      });
+
+      // Player count briefly reaches 2, then heartbeat evicts silent rawSocket back to 1
+      await expect.poll(() => h.runtime.getPlayerCount()).toBe(2);
+      await expect.poll(() => h.runtime.getPlayerCount(), { timeout: 1_500 }).toBe(1);
+
+      // Close real playerWs cleanly -> drops back to 0
+      playerWs.close();
+      await expect.poll(() => h.runtime.getPlayerCount()).toBe(0);
+    } finally {
+      dockWs?.close();
+      playerWs?.close();
+      rawSocket?.destroy();
       await h.app.close();
       await h.runtime.stop();
     }

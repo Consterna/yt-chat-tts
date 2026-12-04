@@ -14,11 +14,39 @@ test.describe('YT Chat TTS Dock & Player E2E', () => {
     const context = await browser.newContext();
     const consoleErrors: string[] = [];
     const failedResponses: string[] = [];
+    const dockHealthRequests: string[] = [];
+
+    const dockPage = await context.newPage();
+    dockPage.on('pageerror', (err) => consoleErrors.push(`dock pageerror: ${err.message}`));
+    dockPage.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(`dock console: ${msg.text()}`);
+    });
+    dockPage.on('request', (req) => {
+      if (req.url().includes('/api/health')) dockHealthRequests.push(req.url());
+    });
+    dockPage.on('response', (res) => {
+      if (res.status() >= 400) failedResponses.push(`${res.status()} ${res.url()}`);
+    });
+
+    // Open /dock first to verify reactive banner appears before /player connects (without /api/health polling)
+    await dockPage.goto('/dock');
+    await expect(dockPage.locator('#pill-source')).toContainText('mock: connected');
+    await expect(dockPage.locator('#player-missing-banner')).toBeVisible();
 
     const playerPage = await context.newPage();
+    const playerPlaybackErrors: string[] = [];
     playerPage.on('pageerror', (err) => consoleErrors.push(`player pageerror: ${err.message}`));
     playerPage.on('console', (msg) => {
       if (msg.type() === 'error') consoleErrors.push(`player console: ${msg.text()}`);
+    });
+    playerPage.on('websocket', (ws) => {
+      ws.on('framesent', (frame) => {
+        const text =
+          typeof frame.payload === 'string' ? frame.payload : frame.payload.toString('utf8');
+        if (text.includes('playback_error')) {
+          playerPlaybackErrors.push(text);
+        }
+      });
     });
     playerPage.on('response', (res) => {
       if (res.status() >= 400) failedResponses.push(`${res.status()} ${res.url()}`);
@@ -27,18 +55,6 @@ test.describe('YT Chat TTS Dock & Player E2E', () => {
     await playerPage.goto('/player');
     await expect(playerPage.locator('#player-ws-pill')).toHaveText('Reproductor Conectado');
 
-    const dockPage = await context.newPage();
-    dockPage.on('pageerror', (err) => consoleErrors.push(`dock pageerror: ${err.message}`));
-    dockPage.on('console', (msg) => {
-      if (msg.type() === 'error') consoleErrors.push(`dock console: ${msg.text()}`);
-    });
-    dockPage.on('response', (res) => {
-      if (res.status() >= 400) failedResponses.push(`${res.status()} ${res.url()}`);
-    });
-
-    await dockPage.goto('/dock');
-    await expect(dockPage.locator('#pill-source')).toContainText('mock: connected');
-
     // Run axe-core WCAG accessibility scan on both pages
     const dockAxe = await new AxeBuilder({ page: dockPage }).analyze();
     expect(dockAxe.violations).toEqual([]);
@@ -46,13 +62,28 @@ test.describe('YT Chat TTS Dock & Player E2E', () => {
     const playerAxe = await new AxeBuilder({ page: playerPage }).analyze();
     expect(playerAxe.violations).toEqual([]);
 
-    // Player banner should stay hidden once /player is connected
+    // Player banner should hide reactively once /player is connected
     await expect(dockPage.locator('#player-missing-banner')).toBeHidden({ timeout: 6_000 });
 
     // Wait for mock chat messages to arrive and verify stats increment
     await expect
       .poll(async () => Number(await dockPage.locator('#stat-received').textContent()))
       .toBeGreaterThanOrEqual(2);
+
+    // Test 1-click mute button on feed item
+    const firstEnabledMuteBtn = dockPage
+      .locator('#feed-list .btn-mute-user:not([disabled])')
+      .first();
+    await expect(firstEnabledMuteBtn).toBeVisible({ timeout: 6_000 });
+    const mutedAuthor = (await firstEnabledMuteBtn.getAttribute('data-author-name')) ?? '';
+    expect(mutedAuthor.length).toBeGreaterThan(0);
+    const muteBtnForAuthor = dockPage
+      .locator(`#feed-list .btn-mute-user[data-author-name="${mutedAuthor.replace(/"/g, '\\"')}"]`)
+      .first();
+    await muteBtnForAuthor.click();
+    await expect(muteBtnForAuthor).toBeDisabled();
+    await expect(muteBtnForAuthor).toHaveText('Silenciado');
+    await expect(dockPage.locator('#toast-message')).toContainText('silenciado');
 
     // Toggle pause / resume from dock
     const btnPause = dockPage.locator('#btn-pause');
@@ -73,18 +104,83 @@ test.describe('YT Chat TTS Dock & Player E2E', () => {
     const xssPayload = '<img src=x onerror="window.__xssTriggered=true">';
     await dockPage.locator('#test-text-input').fill(xssPayload);
     await dockPage.locator('#btn-test-speech').click();
-    await expect(dockPage.locator('#feed-list')).toContainText(xssPayload, { timeout: 6_000 });
+    await expect(dockPage.locator('#feed-list')).toContainText(xssPayload, { timeout: 10_000 });
     const triggered = await dockPage.evaluate(() =>
       Boolean((globalThis as { __xssTriggered?: boolean }).__xssTriggered),
     );
     expect(triggered).toBe(false);
 
-    // Expand advanced settings, save settings (verifying valid patterns), and check 380px OBS Dock width
+    // Clear pending queue, trigger active playback, and click Skip — /player must stop cleanly without false playback errors
+    await dockPage.locator('#btn-clear').click();
+    await expect(dockPage.locator('#queue-count')).toHaveText('0');
+    await dockPage
+      .locator('#test-text-input')
+      .fill(
+        'Esta es una prueba suficientemente larga para comprobar que saltar el audio activo no genera errores falsos en el reproductor',
+      );
+    await dockPage.locator('#btn-test-speech').click();
+    await expect(playerPage.locator('#now-playing-card')).toHaveAttribute('data-active', 'true', {
+      timeout: 10_000,
+    });
+    await dockPage.locator('#btn-skip').click();
+    await expect(playerPage.locator('#now-playing-card')).toHaveAttribute('data-active', 'false', {
+      timeout: 5_000,
+    });
+    await expect(playerPage.locator('#toast-message')).not.toContainText(
+      /decodificar|reproducir|abort/i,
+    );
+    expect(playerPlaybackErrors).toEqual([]);
+
+    // Expand advanced settings, verify dirtyFields protection against incoming WS config_update, then save settings
     await dockPage.locator('#heading-settings').click();
     await expect(dockPage.locator('#rate-input')).toBeVisible();
+    await expect(dockPage.locator('#blocked-users-input')).toHaveValue(
+      new RegExp(mutedAuthor.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')),
+    );
+
+    await dockPage.locator('#blocked-words-input').fill('palabrotas, spamlink');
+    const patchRes = await dockPage.request.patch('/api/config', {
+      data: { tts: { speakAuthor: false } },
+    });
+    expect(patchRes.ok()).toBe(true);
+    await expect(dockPage.locator('#chk-speak-author')).not.toBeChecked({ timeout: 5_000 });
+    // Dirty field must retain typed text despite WS config_update
+    await expect(dockPage.locator('#blocked-words-input')).toHaveValue('palabrotas, spamlink');
+
+    // Update volume slider, maxQueue, maxEmojis, and OBS password preservation/clearing
+    await dockPage.locator('#volume-input').fill('65');
+    await expect(dockPage.locator('#volume-value')).toHaveText('65%');
+    await dockPage.locator('#max-queue-input').fill('25');
+    await dockPage.locator('#max-emojis-input').fill('4');
+    await dockPage.locator('#obs-password-input').fill('secreto-obs-e2e');
     await dockPage.locator('#btn-save-settings').click();
     await expect(dockPage.locator('#toast-message')).toContainText('Configuración guardada');
 
+    await expect(dockPage.locator('#obs-password-input')).toHaveValue('');
+    await expect(dockPage.locator('#obs-password-input')).toHaveAttribute(
+      'placeholder',
+      '•••••••• (guardada)',
+    );
+    await expect(dockPage.locator('#chk-obs-clear-password')).toBeEnabled();
+
+    const stateWithPwd = await (await dockPage.request.get('/api/state')).json();
+    expect(stateWithPwd.hasObsPassword).toBe(true);
+    expect('password' in stateWithPwd.config.obs).toBe(false);
+    expect(stateWithPwd.config.tts.volume).toBeCloseTo(0.65, 2);
+    expect(stateWithPwd.config.tts.maxQueueSize).toBe(25);
+    expect(stateWithPwd.config.filters.maxEmojiCount).toBe(4);
+    expect(stateWithPwd.config.filters.blockedWords).toEqual(['palabrotas', 'spamlink']);
+
+    // Explicitly clear stored OBS password
+    await dockPage.locator('#chk-obs-clear-password').check();
+    await dockPage.locator('#btn-save-settings').click();
+    await expect(dockPage.locator('#chk-obs-clear-password')).toBeDisabled();
+    await expect(dockPage.locator('#obs-password-input')).toHaveAttribute(
+      'placeholder',
+      'Opcional',
+    );
+
+    // Check 380px OBS Dock width layout without horizontal overflow
     await dockPage.setViewportSize({ width: 380, height: 760 });
     const dockOverflow = await dockPage.evaluate(() => {
       const g = globalThis as any;
@@ -99,6 +195,11 @@ test.describe('YT Chat TTS Dock & Player E2E', () => {
     expect((dockOverflow.feedRect as { y: number }).y).toBeGreaterThan(
       (dockOverflow.queueRect as { y: number }).y,
     );
+
+    // Closing /player must bring #player-missing-banner back reactively without /api/health polling
+    await playerPage.close();
+    await expect(dockPage.locator('#player-missing-banner')).toBeVisible({ timeout: 5_000 });
+    expect(dockHealthRequests).toEqual([]);
 
     expect(consoleErrors).toEqual([]);
     expect(failedResponses).toEqual([]);

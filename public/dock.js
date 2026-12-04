@@ -27,11 +27,17 @@ const els = {
   engineModeSelect: $('engine-mode-select'),
   rateInput: $('rate-input'),
   pitchInput: $('pitch-input'),
+  volumeInput: $('volume-input'),
+  volumeValue: $('volume-value'),
   cooldownInput: $('cooldown-input'),
   maxlenInput: $('maxlen-input'),
+  maxQueueInput: $('max-queue-input'),
+  maxEmojisInput: $('max-emojis-input'),
   blockedUsersInput: $('blocked-users-input'),
+  blockedWordsInput: $('blocked-words-input'),
   obsUrlInput: $('obs-url-input'),
   obsPasswordInput: $('obs-password-input'),
+  chkObsClearPassword: $('chk-obs-clear-password'),
   obsPlayerNameInput: $('obs-player-name-input'),
   chkTtsEnabled: $('chk-tts-enabled'),
   chkSpeakAuthor: $('chk-speak-author'),
@@ -47,10 +53,68 @@ const els = {
   toastClose: $('toast-close'),
 };
 
+const SOURCE_FORM_FIELD_IDS = ['target-input', 'source-mode-select'];
+const SETTINGS_FORM_FIELD_IDS = [
+  'voice-select',
+  'engine-mode-select',
+  'rate-input',
+  'pitch-input',
+  'volume-input',
+  'cooldown-input',
+  'maxlen-input',
+  'max-queue-input',
+  'max-emojis-input',
+  'blocked-users-input',
+  'blocked-words-input',
+  'obs-url-input',
+  'obs-password-input',
+  'chk-obs-clear-password',
+  'obs-player-name-input',
+  'chk-tts-enabled',
+  'chk-speak-author',
+  'chk-strip-urls',
+  'chk-ignore-commands',
+  'chk-members-only',
+  'chk-obs-enabled',
+];
+
+const dirtyFields = new Set();
+
 let ws = null;
 let reconnectTimer = null;
 let toastTimer = null;
 let currentVoice = 'es-CO-GonzaloNeural';
+let currentBlockedUsers = [];
+
+function trackDirtyFields(ids) {
+  for (const id of ids) {
+    const el = $(id);
+    if (!el) continue;
+    const mark = () => dirtyFields.add(id);
+    el.addEventListener('input', mark);
+    el.addEventListener('change', mark);
+  }
+}
+
+trackDirtyFields([...SOURCE_FORM_FIELD_IDS, ...SETTINGS_FORM_FIELD_IDS]);
+
+els.volumeInput?.addEventListener('input', () => {
+  if (els.volumeValue && els.volumeInput) {
+    els.volumeValue.textContent = `${els.volumeInput.value}%`;
+  }
+});
+
+els.obsPasswordInput?.addEventListener('input', () => {
+  if (els.obsPasswordInput && els.obsPasswordInput.value.length > 0 && els.chkObsClearPassword) {
+    els.chkObsClearPassword.checked = false;
+  }
+});
+
+els.chkObsClearPassword?.addEventListener('change', () => {
+  if (els.chkObsClearPassword?.checked && els.obsPasswordInput) {
+    els.obsPasswordInput.value = '';
+  }
+});
 
 function showToast(level, message) {
   if (!els.toast || !els.toastMessage) {
@@ -94,6 +158,14 @@ function setPill(el, text, tone) {
 function sendWs(msg) {
   if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify(msg));
+    return true;
+  }
+  return false;
+}
+
+function renderPlayerBanner(playerCount) {
+  if (els.playerBanner) {
+    els.playerBanner.classList.toggle('hidden', Number(playerCount) > 0);
   }
 }
 
@@ -154,27 +226,70 @@ function renderQueue(queue, isPaused) {
   }
 }
 
-function renderFeed(items) {
+function isUserBlocked(authorName, authorId) {
+  const normName = (authorName || '').trim().toLowerCase();
+  const normId = (authorId || '').trim().toLowerCase();
+  return currentBlockedUsers.some((entry) => {
+    const normEntry = String(entry).trim().toLowerCase();
+    return normEntry && (normEntry === normName || (normId && normEntry === normId));
+  });
+}
+
+function syncMuteButtons() {
   if (!els.feedList) return;
-  els.feedList.replaceChildren();
-  const reversed = [...items].reverse();
-  for (const entry of reversed) {
-    els.feedList.appendChild(createFeedNode(entry));
+  const buttons = els.feedList.querySelectorAll('.btn-mute-user');
+  for (const btn of buttons) {
+    const blocked = isUserBlocked(btn.dataset.authorName, btn.dataset.authorId);
+    btn.disabled = blocked;
+    btn.textContent = blocked ? 'Silenciado' : 'Silenciar';
   }
 }
 
-function prependFeed(entry) {
-  if (!els.feedList) return;
-  els.feedList.prepend(createFeedNode(entry));
-  while (els.feedList.children.length > 100) {
-    els.feedList.lastElementChild?.remove();
+async function muteUser(authorName, authorId, btn) {
+  btn.disabled = true;
+  btn.textContent = 'Silenciado';
+
+  if (sendWs({ type: 'mute_user', authorName, authorId })) {
+    if (!isUserBlocked(authorName, authorId)) {
+      currentBlockedUsers = [...currentBlockedUsers, authorName];
+      syncMuteButtons();
+    }
+    showToast('info', `Usuario "${authorName}" silenciado`);
+    return;
+  }
+
+  try {
+    const res = await fetch('/api/control/mute_user', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ authorName, authorId }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: 'Error al silenciar usuario' }));
+      showToast('error', err.error ?? 'Error al silenciar usuario');
+      btn.disabled = false;
+      btn.textContent = 'Silenciar';
+      return;
+    }
+    if (!isUserBlocked(authorName, authorId)) {
+      currentBlockedUsers = [...currentBlockedUsers, authorName];
+      syncMuteButtons();
+    }
+    showToast('info', `Usuario "${authorName}" silenciado`);
+  } catch {
+    showToast('error', 'No se pudo conectar para silenciar usuario');
+    btn.disabled = false;
+    btn.textContent = 'Silenciar';
   }
 }
 
-function createMessageNode(event, bodyText, tagText) {
+function createMessageNode(event, bodyText, tagText, options = {}) {
   const wrap = document.createElement('article');
   wrap.className = 'msg-item';
   wrap.dataset.priority = event.priority;
+  if (event.id) {
+    wrap.dataset.eventId = event.id;
+  }
 
   const head = document.createElement('div');
   head.className = 'msg-head';
@@ -185,22 +300,84 @@ function createMessageNode(event, bodyText, tagText) {
     ? `${event.authorName} (${event.amountDisplay})`
     : event.authorName;
 
+  const actions = document.createElement('div');
+  actions.className = 'msg-head-actions';
+
   const meta = document.createElement('span');
   meta.className = 'msg-meta';
   meta.textContent = tagText;
+  actions.appendChild(meta);
+
+  if (options.showMuteButton) {
+    const muteBtn = document.createElement('button');
+    muteBtn.type = 'button';
+    muteBtn.className = 'btn-mute-user';
+    muteBtn.dataset.authorName = event.authorName;
+    muteBtn.dataset.authorId = event.authorId || '';
+    muteBtn.setAttribute('aria-label', `Silenciar usuario ${event.authorName}`);
+    const blocked = isUserBlocked(event.authorName, event.authorId);
+    muteBtn.disabled = blocked;
+    muteBtn.textContent = blocked ? 'Silenciado' : 'Silenciar';
+    muteBtn.addEventListener('click', () => {
+      void muteUser(event.authorName, event.authorId, muteBtn);
+    });
+    actions.appendChild(muteBtn);
+  }
 
   const body = document.createElement('p');
   body.className = 'msg-body';
   body.textContent = bodyText;
 
-  head.append(author, meta);
+  head.append(author, actions);
   wrap.append(head, body);
   return wrap;
 }
 
 function createFeedNode(entry) {
   const statusLabel = entry.reason ? `${entry.status} (${entry.reason})` : entry.status;
-  return createMessageNode(entry.event, entry.event.text, statusLabel);
+  return createMessageNode(entry.event, entry.event.text, statusLabel, { showMuteButton: true });
+}
+
+function renderFeed(items) {
+  if (!els.feedList) return;
+  els.feedList.replaceChildren();
+  const seen = new Set();
+  const reversed = [...items].reverse();
+  for (const entry of reversed) {
+    if (entry.event?.id) {
+      if (seen.has(entry.event.id)) {
+        continue;
+      }
+      seen.add(entry.event.id);
+    }
+    els.feedList.appendChild(createFeedNode(entry));
+  }
+}
+
+function prependFeed(entry) {
+  if (!els.feedList) return;
+  const statusLabel = entry.reason ? `${entry.status} (${entry.reason})` : entry.status;
+  const existing = entry.event?.id
+    ? Array.from(els.feedList.children).find((node) => node.dataset.eventId === entry.event.id)
+    : null;
+  if (existing) {
+    const meta = existing.querySelector('.msg-meta');
+    if (meta) {
+      meta.textContent = statusLabel;
+    }
+    const muteBtn = existing.querySelector('.btn-mute-user');
+    if (muteBtn) {
+      const blocked = isUserBlocked(entry.event.authorName, entry.event.authorId);
+      muteBtn.disabled = blocked;
+      muteBtn.textContent = blocked ? 'Silenciado' : 'Silenciar';
+    }
+    return;
+  }
+
+  els.feedList.prepend(createFeedNode(entry));
+  while (els.feedList.children.length > 100) {
+    els.feedList.lastElementChild?.remove();
+  }
 }
 
 function renderStats(stats) {
@@ -211,39 +388,72 @@ function renderStats(stats) {
   if (els.statFallbacks) els.statFallbacks.textContent = String(stats.ttsFallbacks);
 }
 
-function applyConfigToForm(config) {
-  if (els.targetInput) els.targetInput.value = config.target ?? '';
-  if (els.sourceModeSelect) els.sourceModeSelect.value = config.sourceMode ?? 'auto';
+function setFieldIfClean(el, prop, value) {
+  if (el && !dirtyFields.has(el.id)) {
+    el[prop] = value;
+  }
+}
+
+function applyConfigToForm(config, hasObsPassword = false) {
+  setFieldIfClean(els.targetInput, 'value', config.target ?? '');
+  setFieldIfClean(els.sourceModeSelect, 'value', config.sourceMode ?? 'auto');
 
   currentVoice = config.tts.voice;
-  if (els.voiceSelect && els.voiceSelect.options.length > 0) {
+  if (els.voiceSelect && els.voiceSelect.options.length > 0 && !dirtyFields.has('voice-select')) {
     els.voiceSelect.value = currentVoice;
   }
-  if (els.engineModeSelect) els.engineModeSelect.value = config.tts.engineMode;
-  if (els.rateInput) els.rateInput.value = config.tts.rate;
-  if (els.pitchInput) els.pitchInput.value = config.tts.pitch;
+  setFieldIfClean(els.engineModeSelect, 'value', config.tts.engineMode);
+  setFieldIfClean(els.rateInput, 'value', config.tts.rate);
+  setFieldIfClean(els.pitchInput, 'value', config.tts.pitch);
 
-  if (els.cooldownInput) els.cooldownInput.value = String(config.filters.cooldownMs);
-  if (els.maxlenInput) els.maxlenInput.value = String(config.filters.maxLength);
-  if (els.blockedUsersInput) {
-    els.blockedUsersInput.value = config.filters.blockedUsers.join(', ');
+  if (els.volumeInput && !dirtyFields.has('volume-input')) {
+    const pct = Math.round(Number(config.tts.volume ?? 1) * 100);
+    els.volumeInput.value = String(pct);
+    if (els.volumeValue) {
+      els.volumeValue.textContent = `${pct}%`;
+    }
   }
 
-  if (els.obsUrlInput) els.obsUrlInput.value = config.obs.url;
-  if (els.obsPasswordInput) els.obsPasswordInput.value = config.obs.password;
-  if (els.obsPlayerNameInput) els.obsPlayerNameInput.value = config.obs.playerInputName;
+  setFieldIfClean(els.cooldownInput, 'value', String(config.filters.cooldownMs));
+  setFieldIfClean(els.maxlenInput, 'value', String(config.filters.maxLength));
+  setFieldIfClean(els.maxQueueInput, 'value', String(config.tts.maxQueueSize ?? 40));
+  setFieldIfClean(els.maxEmojisInput, 'value', String(config.filters.maxEmojiCount ?? 6));
 
-  if (els.chkTtsEnabled) els.chkTtsEnabled.checked = Boolean(config.tts.enabled);
-  if (els.chkSpeakAuthor) els.chkSpeakAuthor.checked = Boolean(config.tts.speakAuthor);
-  if (els.chkStripUrls) els.chkStripUrls.checked = Boolean(config.filters.stripUrls);
-  if (els.chkIgnoreCommands)
-    els.chkIgnoreCommands.checked = Boolean(config.filters.ignoreBotCommands);
-  if (els.chkMembersOnly) els.chkMembersOnly.checked = Boolean(config.filters.readMembersOnly);
-  if (els.chkObsEnabled) els.chkObsEnabled.checked = Boolean(config.obs.enabled);
+  currentBlockedUsers = Array.isArray(config.filters.blockedUsers)
+    ? [...config.filters.blockedUsers]
+    : [];
+  setFieldIfClean(els.blockedUsersInput, 'value', currentBlockedUsers.join(', '));
+  setFieldIfClean(els.blockedWordsInput, 'value', (config.filters.blockedWords ?? []).join(', '));
+
+  setFieldIfClean(els.obsUrlInput, 'value', config.obs.url);
+  if (els.obsPasswordInput) {
+    els.obsPasswordInput.placeholder = hasObsPassword ? '•••••••• (guardada)' : 'Opcional';
+    if (!dirtyFields.has('obs-password-input')) {
+      els.obsPasswordInput.value = '';
+    }
+  }
+  if (els.chkObsClearPassword) {
+    els.chkObsClearPassword.disabled = !hasObsPassword;
+    if (!hasObsPassword || !dirtyFields.has('chk-obs-clear-password')) {
+      els.chkObsClearPassword.checked = false;
+    }
+  }
+  setFieldIfClean(els.obsPlayerNameInput, 'value', config.obs.playerInputName);
+
+  setFieldIfClean(els.chkTtsEnabled, 'checked', Boolean(config.tts.enabled));
+  setFieldIfClean(els.chkSpeakAuthor, 'checked', Boolean(config.tts.speakAuthor));
+  setFieldIfClean(els.chkStripUrls, 'checked', Boolean(config.filters.stripUrls));
+  setFieldIfClean(els.chkIgnoreCommands, 'checked', Boolean(config.filters.ignoreBotCommands));
+  setFieldIfClean(els.chkMembersOnly, 'checked', Boolean(config.filters.readMembersOnly));
+  setFieldIfClean(els.chkObsEnabled, 'checked', Boolean(config.obs.enabled));
+
+  syncMuteButtons();
 }
 
 function handleSnapshot(snap) {
-  applyConfigToForm(snap.config);
+  const hasPwd = Boolean(snap.hasObsPassword ?? snap.config?.hasObsPassword);
+  applyConfigToForm(snap.config, hasPwd);
+  renderPlayerBanner(snap.playerCount ?? 0);
   renderSourceStatus(snap.sourceStatus);
   renderObsStatus(snap.obsConnected, snap.obsStreamAudio);
   renderQueue(snap.queue, snap.isPaused);
@@ -262,21 +472,9 @@ async function patchConfig(patch) {
     showToast('error', err.error ?? 'Error al guardar configuración');
     return null;
   }
+  const updated = await res.json();
   showToast('info', 'Configuración guardada');
-  return res.json();
-}
-
-async function refreshHealthBanner() {
-  try {
-    const res = await fetch('/api/health');
-    if (!res.ok) return;
-    const health = await res.json();
-    if (els.playerBanner) {
-      els.playerBanner.classList.toggle('hidden', Number(health.playerCount) > 0);
-    }
-  } catch {
-    // Ignore transient health polling error
-  }
+  return updated;
 }
 
 async function loadVoices() {
@@ -302,7 +500,9 @@ async function loadVoices() {
       fallback.textContent = currentVoice;
       els.voiceSelect.prepend(fallback);
     }
-    els.voiceSelect.value = currentVoice;
+    if (!dirtyFields.has('voice-select')) {
+      els.voiceSelect.value = currentVoice;
+    }
   } catch {
     // Keep existing options if request fails
   }
@@ -324,55 +524,100 @@ els.testTextInput?.addEventListener('keydown', (event) => {
   }
 });
 
-els.sourceForm?.addEventListener('submit', (event) => {
+els.sourceForm?.addEventListener('submit', async (event) => {
   event.preventDefault();
-  void patchConfig({
+  const updated = await patchConfig({
     target: els.targetInput?.value.trim() ?? '',
     sourceMode: els.sourceModeSelect?.value ?? 'auto',
   });
+  if (updated) {
+    for (const id of SOURCE_FORM_FIELD_IDS) {
+      dirtyFields.delete(id);
+    }
+    applyConfigToForm(updated, Boolean(updated.hasObsPassword));
+  }
 });
 
 els.testSpeechForm?.addEventListener('submit', async (event) => {
   event.preventDefault();
   const text = els.testTextInput?.value.trim() ?? '';
-  await fetch('/api/control/test_speech', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text }),
-  });
+  try {
+    const res = await fetch('/api/control/test_speech', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: 'Error al probar voz' }));
+      showToast('error', err.error ?? 'Error al probar voz');
+    }
+  } catch {
+    showToast('error', 'Error de red al enviar prueba de voz');
+  }
 });
 
-els.settingsForm?.addEventListener('submit', (event) => {
+els.settingsForm?.addEventListener('submit', async (event) => {
   event.preventDefault();
-  const blockedUsers = (els.blockedUsersInput?.value ?? '')
-    .split(',')
-    .map((u) => u.trim())
-    .filter(Boolean);
+  const splitCommaList = (raw) =>
+    (raw ?? '')
+      .split(',')
+      .map((u) => u.trim())
+      .filter(Boolean);
 
-  void patchConfig({
+  const blockedUsers = splitCommaList(els.blockedUsersInput?.value);
+  const blockedWords = splitCommaList(els.blockedWordsInput?.value);
+
+  const obsPatch = {
+    enabled: Boolean(els.chkObsEnabled?.checked),
+    url: els.obsUrlInput?.value.trim() || 'ws://127.0.0.1:4455',
+    playerInputName: els.obsPlayerNameInput?.value.trim() || 'YT Chat TTS Player',
+  };
+
+  const typedPassword = els.obsPasswordInput?.value ?? '';
+  if (els.chkObsClearPassword?.checked) {
+    obsPatch.clearPassword = true;
+  } else if (typedPassword.length > 0) {
+    obsPatch.password = typedPassword;
+  }
+
+  const volumeRatio = Math.min(1, Math.max(0, Number(els.volumeInput?.value ?? 100) / 100));
+
+  const updated = await patchConfig({
     tts: {
       enabled: Boolean(els.chkTtsEnabled?.checked),
       engineMode: els.engineModeSelect?.value ?? 'auto',
       voice: els.voiceSelect?.value || currentVoice,
       rate: els.rateInput?.value.trim() || '+0%',
       pitch: els.pitchInput?.value.trim() || '+0Hz',
+      volume: volumeRatio,
       speakAuthor: Boolean(els.chkSpeakAuthor?.checked),
+      maxQueueSize: Number(els.maxQueueInput?.value ?? 40),
     },
     filters: {
       cooldownMs: Number(els.cooldownInput?.value ?? 4000),
       maxLength: Number(els.maxlenInput?.value ?? 180),
+      maxEmojiCount: Number(els.maxEmojisInput?.value ?? 6),
       blockedUsers,
+      blockedWords,
       stripUrls: Boolean(els.chkStripUrls?.checked),
       ignoreBotCommands: Boolean(els.chkIgnoreCommands?.checked),
       readMembersOnly: Boolean(els.chkMembersOnly?.checked),
     },
-    obs: {
-      enabled: Boolean(els.chkObsEnabled?.checked),
-      url: els.obsUrlInput?.value.trim() || 'ws://127.0.0.1:4455',
-      password: els.obsPasswordInput?.value ?? '',
-      playerInputName: els.obsPlayerNameInput?.value.trim() || 'YT Chat TTS Player',
-    },
+    obs: obsPatch,
   });
+
+  if (updated) {
+    for (const id of SETTINGS_FORM_FIELD_IDS) {
+      dirtyFields.delete(id);
+    }
+    if (els.obsPasswordInput) {
+      els.obsPasswordInput.value = '';
+    }
+    if (els.chkObsClearPassword) {
+      els.chkObsClearPassword.checked = false;
+    }
+    applyConfigToForm(updated, Boolean(updated.hasObsPassword));
+  }
 });
 
 els.btnPause?.addEventListener('click', () => sendWs({ type: 'toggle_pause' }));
@@ -395,7 +640,9 @@ function connectWs() {
     switch (msg.type) {
       case 'snapshot':
         handleSnapshot(msg.payload);
-        void refreshHealthBanner();
+        break;
+      case 'player_status':
+        renderPlayerBanner(msg.payload?.playerCount ?? 0);
         break;
       case 'source_status':
         renderSourceStatus(msg.payload);
@@ -420,6 +667,10 @@ function connectWs() {
     }
   });
 
+  ws.addEventListener('error', () => {
+    setPill(els.pillSource, 'Socket: Error de conexión', 'warn');
+  });
+
   ws.addEventListener('close', () => {
     setPill(els.pillSource, 'Socket: Reconectando...', 'warn');
     if (reconnectTimer) clearTimeout(reconnectTimer);
@@ -429,5 +680,4 @@ function connectWs() {
 
 void loadVoices().then(() => {
   connectWs();
-  setInterval(() => void refreshHealthBanner(), 4_000);
 });

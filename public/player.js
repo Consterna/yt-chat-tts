@@ -22,6 +22,7 @@ let ws = null;
 let reconnectTimer = null;
 let currentSpeech = null;
 let pendingAutoplaySpeech = null;
+let playbackGen = 0;
 let selectedSinkId = localStorage.getItem('yt_chat_tts_sink_id') || '';
 
 function showToast(level, message) {
@@ -91,16 +92,27 @@ async function applySinkIdIfSupported() {
 
 async function playSpeech(speech) {
   if (!els.audio || !speech) return;
+  const myGen = ++playbackGen;
   currentSpeech = speech;
   pendingAutoplaySpeech = null;
   renderNowPlaying(speech);
   await applySinkIdIfSupported();
 
+  if (myGen !== playbackGen || !currentSpeech || currentSpeech.item.id !== speech.item.id) {
+    return;
+  }
+
   els.audio.src = speech.audioUrl;
   try {
     await els.audio.play();
+    if (myGen !== playbackGen) {
+      return;
+    }
     els.autoplayBanner?.classList.add('hidden');
   } catch (err) {
+    if (myGen !== playbackGen || (err && err.name === 'AbortError')) {
+      return;
+    }
     const isBlocked = err && err.name === 'NotAllowedError';
     if (isBlocked) {
       pendingAutoplaySpeech = speech;
@@ -119,14 +131,15 @@ function stopCurrentPlayback(itemId) {
   if (itemId && currentSpeech && currentSpeech.item.id !== itemId) {
     return;
   }
+  playbackGen += 1;
+  pendingAutoplaySpeech = null;
+  currentSpeech = null;
+  renderNowPlaying(null);
   if (els.audio) {
     els.audio.pause();
     els.audio.removeAttribute('src');
     els.audio.load();
   }
-  pendingAutoplaySpeech = null;
-  currentSpeech = null;
-  renderNowPlaying(null);
 }
 
 els.audio?.addEventListener('ended', () => {
@@ -140,7 +153,7 @@ els.audio?.addEventListener('ended', () => {
 
 els.audio?.addEventListener('error', () => {
   const failed = currentSpeech;
-  if (!failed) return;
+  if (!failed || !els.audio?.getAttribute('src')) return;
   currentSpeech = null;
   renderNowPlaying(null);
   sendWs({
@@ -257,6 +270,13 @@ function connectWs() {
         break;
       default:
         break;
+    }
+  });
+
+  ws.addEventListener('error', () => {
+    if (els.wsPill) {
+      els.wsPill.textContent = 'Error de conexión';
+      els.wsPill.dataset.tone = 'warn';
     }
   });
 

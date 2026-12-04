@@ -69,6 +69,7 @@ export class ObsBridge {
   private lastSignalSeq = -1;
   private connecting = false;
   private stopped = true;
+  private hasWarnedOffline = false;
 
   constructor(options: ObsBridgeOptions = {}) {
     this.baseReconnectMs = options.reconnectMs ?? 8_000;
@@ -86,7 +87,14 @@ export class ObsBridge {
   }
 
   async start(settings: ObsSettings, callbacks: ObsBridgeCallbacks): Promise<void> {
+    const targetChanged =
+      !this.settings ||
+      this.settings.url !== settings.url ||
+      (!this.settings.enabled && settings.enabled);
     await this.stop();
+    if (targetChanged) {
+      this.hasWarnedOffline = false;
+    }
     this.stopped = false;
     this.settings = settings;
     this.callbacks = callbacks;
@@ -183,8 +191,11 @@ export class ObsBridge {
       if (this.stopped) {
         return;
       }
-      const msg = err instanceof Error ? err.message : String(err);
-      this.callbacks?.onLog?.('warn', `Error de conexión con OBS WebSocket: ${msg}`);
+      if (!this.hasWarnedOffline) {
+        this.hasWarnedOffline = true;
+        const msg = err instanceof Error ? err.message : String(err);
+        this.callbacks?.onLog?.('warn', `Error de conexión con OBS WebSocket: ${msg}`);
+      }
       if (this.connecting) {
         return;
       }
@@ -248,6 +259,7 @@ export class ObsBridge {
 
       this.connecting = false;
       this.connected = true;
+      this.hasWarnedOffline = false;
       this.reconnectAttempts = 0;
       await this.syncMonitorTypeOnConnect(client, this.settings);
       this.callbacks?.onConnectionChange(true, this.streamAudio);

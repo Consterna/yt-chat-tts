@@ -532,3 +532,68 @@ body.player-page {
   margin: 0;
   user-select: text;
 }
+
+.status-detail {
+  margin: 0;
+}
+
+.settings-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.btn-toast-close {
+  min-block-size: 30px;
+  min-inline-size: 30px;
+  padding: 2px 8px;
+}
+
+.range-row {
+  display: flex;
+  align-items: center;
+  min-block-size: 36px;
+}
+
+.range-row input[type='range'] {
+  width: 100%;
+  min-width: 0;
+  accent-color: var(--accent-primary);
+}
+
+.check-label-compact {
+  min-block-size: 26px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.msg-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.btn-mute-user {
+  min-block-size: 24px;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.btn-mute-user:hover:not(:disabled) {
+  background: var(--status-danger-bg);
+  border-color: transparent;
+  color: #ffffff;
+}
+
+.btn-mute-user:disabled {
+  opacity: 0.65;
+  cursor: not-allowed;
+}

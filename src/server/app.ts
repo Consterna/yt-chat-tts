@@ -3,7 +3,6 @@ import { fileURLToPath } from 'node:url';
 import fastifyStatic from '@fastify/static';
 import fastifyWebsocket from '@fastify/websocket';
 import Fastify, { type FastifyInstance } from 'fastify';
-import { listVoices } from 'edge-tts-universal';
 import { z } from 'zod';
 import type { RuntimeController } from '../pipeline/runtime.js';
 import {
@@ -14,6 +13,20 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, '../../public');
+
+const AUDIO_ID_REGEX = /^[a-f0-9]{16,40}$/;
+
+const CSP_HEADER = [
+  "default-src 'none'",
+  "script-src 'self'",
+  "style-src 'self'",
+  "img-src 'self'",
+  "media-src 'self' blob:",
+  "connect-src 'self' ws: wss:",
+  "base-uri 'none'",
+  "form-action 'self'",
+  "frame-ancestors 'self'",
+].join('; ');
 
 const TestSpeechBodySchema = z.object({
   text: z.string().max(300).default('Prueba de voz de YouTube Chat TTS'),
@@ -42,20 +55,36 @@ const FALLBACK_VOICES = [
 export interface ServerOptions {
   runtime: RuntimeController;
   publicDir?: string;
+  heartbeatIntervalMs?: number;
 }
 
 interface WsSocketLike {
   readyState: number;
   send(data: string): void;
+  ping?(data?: unknown, mask?: boolean, cb?: (err?: Error) => void): void;
+  terminate?(): void;
+  close?(): void;
   on(event: 'message', listener: (raw: Buffer | ArrayBuffer | Buffer[]) => void): void;
   on(event: 'close', listener: () => void): void;
+  on(event: 'error', listener: (err: Error) => void): void;
+  on(event: 'pong', listener: () => void): void;
+}
+
+interface WsClientMeta {
+  role: 'dock' | 'player';
+  alive: boolean;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 export async function buildServer(options: ServerOptions): Promise<FastifyInstance> {
   const { runtime } = options;
+  const heartbeatIntervalMs = options.heartbeatIntervalMs ?? 30_000;
   const app = Fastify({ logger: false });
   const startedAt = Date.now();
-  const sockets = new Map<WsSocketLike, 'dock' | 'player'>();
+  const sockets = new Map<WsSocketLike, WsClientMeta>();
 
   let cachedVoices: typeof FALLBACK_VOICES | null = null;
 
@@ -63,6 +92,7 @@ export async function buildServer(options: ServerOptions): Promise<FastifyInstan
     reply.header('X-Content-Type-Options', 'nosniff');
     reply.header('Cross-Origin-Resource-Policy', 'same-origin');
     reply.header('Referrer-Policy', 'no-referrer');
+    reply.header('Content-Security-Policy', CSP_HEADER);
   });
 
   await app.register(fastifyWebsocket);
@@ -72,16 +102,78 @@ export async function buildServer(options: ServerOptions): Promise<FastifyInstan
     index: false,
   });
 
+  function updatePlayerCount(): void {
+    let players = 0;
+    for (const meta of sockets.values()) {
+      if (meta.role === 'player') {
+        players += 1;
+      }
+    }
+    runtime.setPlayerCount(players);
+  }
+
+  function unregisterSocket(ws: WsSocketLike): void {
+    if (sockets.delete(ws)) {
+      updatePlayerCount();
+    }
+  }
+
+  function safeSend(ws: WsSocketLike, serialized: string): void {
+    if (ws.readyState !== 1) {
+      return;
+    }
+    try {
+      ws.send(serialized);
+    } catch {
+      unregisterSocket(ws);
+    }
+  }
+
+  const heartbeatTimer =
+    heartbeatIntervalMs > 0
+      ? setInterval(() => {
+          let changed = false;
+          for (const [ws, meta] of sockets.entries()) {
+            if (!meta.alive) {
+              sockets.delete(ws);
+              changed = true;
+              try {
+                if (typeof ws.terminate === 'function') {
+                  ws.terminate();
+                } else {
+                  ws.close?.();
+                }
+              } catch {
+                // Ignore broken socket close failures
+              }
+              continue;
+            }
+            meta.alive = false;
+            try {
+              ws.ping?.();
+            } catch {
+              sockets.delete(ws);
+              changed = true;
+            }
+          }
+          if (changed) {
+            updatePlayerCount();
+          }
+        }, heartbeatIntervalMs)
+      : null;
+  heartbeatTimer?.unref();
+
   const unsubscribeRuntime = runtime.subscribe((msg: WsServerMessage) => {
     const serialized = JSON.stringify(msg);
     for (const [ws] of sockets) {
-      if (ws.readyState === 1) {
-        ws.send(serialized);
-      }
+      safeSend(ws, serialized);
     }
   });
 
   app.addHook('onClose', async () => {
+    if (heartbeatTimer !== null) {
+      clearInterval(heartbeatTimer);
+    }
     unsubscribeRuntime();
     sockets.clear();
   });
@@ -142,7 +234,11 @@ export async function buildServer(options: ServerOptions): Promise<FastifyInstan
       return { ok: true };
     }
 
-    const mapped = WsClientMessageSchema.safeParse({ type: action });
+    const candidate = {
+      ...(isPlainObject(req.body) ? req.body : {}),
+      type: action,
+    };
+    const mapped = WsClientMessageSchema.safeParse(candidate);
     if (!mapped.success) {
       return reply.code(400).send({ error: `Acción no soportada: ${action}` });
     }
@@ -153,6 +249,9 @@ export async function buildServer(options: ServerOptions): Promise<FastifyInstan
   app.get('/api/audio/:id', async (req, reply) => {
     const params = req.params as { id?: string };
     const id = params.id ?? '';
+    if (!AUDIO_ID_REGEX.test(id)) {
+      return reply.code(400).send({ error: 'ID de audio inválido' });
+    }
     const entry = runtime.getAudio(id);
     if (!entry) {
       return reply.code(404).send({ error: 'Audio no disponible o expirado' });
@@ -167,6 +266,7 @@ export async function buildServer(options: ServerOptions): Promise<FastifyInstan
       return { voices: cachedVoices };
     }
     try {
+      const { listVoices } = await import('edge-tts-universal');
       const remote = await Promise.race([
         listVoices(),
         new Promise<null>((resolve) => setTimeout(() => resolve(null), 4_000)),
@@ -194,14 +294,21 @@ export async function buildServer(options: ServerOptions): Promise<FastifyInstan
     const url = new URL(req.url, 'http://127.0.0.1');
     const role = url.searchParams.get('role') === 'player' ? 'player' : 'dock';
     const ws = socket as unknown as WsSocketLike;
-    sockets.set(ws, role);
+    sockets.set(ws, { role, alive: true });
     updatePlayerCount();
 
     const snapshotMsg: WsServerMessage = {
       type: 'snapshot',
       payload: runtime.getSnapshot(),
     };
-    ws.send(JSON.stringify(snapshotMsg));
+    safeSend(ws, JSON.stringify(snapshotMsg));
+
+    ws.on('pong', () => {
+      const meta = sockets.get(ws);
+      if (meta) {
+        meta.alive = true;
+      }
+    });
 
     ws.on('message', (raw) => {
       try {
@@ -216,21 +323,14 @@ export async function buildServer(options: ServerOptions): Promise<FastifyInstan
       }
     });
 
+    ws.on('error', () => {
+      unregisterSocket(ws);
+    });
+
     ws.on('close', () => {
-      sockets.delete(ws);
-      updatePlayerCount();
+      unregisterSocket(ws);
     });
   });
-
-  function updatePlayerCount(): void {
-    let players = 0;
-    for (const role of sockets.values()) {
-      if (role === 'player') {
-        players += 1;
-      }
-    }
-    runtime.setPlayerCount(players);
-  }
 
   return app;
 }
