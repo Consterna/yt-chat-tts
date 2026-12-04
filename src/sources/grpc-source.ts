@@ -111,6 +111,7 @@ export interface GrpcSourceOptions {
   protoPath?: string;
   hl?: string;
   backlogGraceMs?: number;
+  fetchTimeoutMs?: number;
   fetchFn?: typeof fetch;
   clientFactory?: (endpoint: string) => Promise<GrpcChatClient>;
 }
@@ -179,11 +180,13 @@ export class GrpcOfficialSource implements ChatSource {
   private readonly protoPath: string;
   private readonly hl: string;
   private readonly backlogGraceMs: number;
+  private readonly fetchTimeoutMs: number;
   private readonly fetchFn: typeof fetch;
   private readonly clientFactory?: (endpoint: string) => Promise<GrpcChatClient>;
 
   private client: GrpcChatClient | null = null;
   private stream: GrpcReadableStream | null = null;
+  private fetchAbortController: AbortController | null = null;
   private stopped = false;
   private generation = 0;
   private nextPageToken: string | undefined;
@@ -195,6 +198,7 @@ export class GrpcOfficialSource implements ChatSource {
     this.protoPath = options.protoPath ?? DEFAULT_PROTO_PATH;
     this.hl = options.hl ?? 'es';
     this.backlogGraceMs = options.backlogGraceMs ?? 10_000;
+    this.fetchTimeoutMs = options.fetchTimeoutMs ?? 10_000;
     this.fetchFn = options.fetchFn ?? fetch;
     this.clientFactory = options.clientFactory;
   }
@@ -208,8 +212,11 @@ export class GrpcOfficialSource implements ChatSource {
   }
 
   async start(target: string, callbacks: SourceCallbacks): Promise<void> {
-    await this.stop();
     const currentGen = ++this.generation;
+    await this.stopInternal();
+    if (this.generation !== currentGen) {
+      return;
+    }
     this.stopped = false;
     const connectionStartedAtMs = Date.now();
 
@@ -238,7 +245,20 @@ export class GrpcOfficialSource implements ChatSource {
         reconnectAttempts: 0,
         quotaUnitsUsed: this.quotaUnitsUsed,
       });
-      liveChatId = await this.fetchLiveChatIdByVideoId(parsed.videoId);
+      const fetchAbort = new AbortController();
+      this.fetchAbortController = fetchAbort;
+      try {
+        liveChatId = await this.fetchLiveChatIdByVideoId(parsed.videoId, fetchAbort.signal);
+      } catch (err) {
+        if (this.stopped || this.generation !== currentGen) {
+          return;
+        }
+        throw err;
+      } finally {
+        if (this.fetchAbortController === fetchAbort) {
+          this.fetchAbortController = null;
+        }
+      }
     } else {
       throw new FatalSourceError(
         `gRPC oficial requiere Video ID o URL con v=... (no soporta ${parsed.kind} directo sin resolver)`,
@@ -361,9 +381,9 @@ export class GrpcOfficialSource implements ChatSource {
         return;
       }
 
-      const grpcFatalCodes = new Set([3, 5, 7, 8, 16, '3', '5', '7', '8', '16']);
+      const grpcFatalCodes = new Set<unknown>([3, 5, 7, 8, 16, '3', '5', '7', '8', '16']);
       const errCode = (err as { code?: unknown })?.code;
-      const isGrpcFatal = errCode !== undefined && grpcFatalCodes.has(errCode as number);
+      const isGrpcFatal = errCode !== undefined && grpcFatalCodes.has(errCode);
       if (isGrpcFatal) {
         const fatal = new FatalSourceError(
           `Error fatal gRPC (${String(errCode)}): ${err.message}`,
@@ -385,8 +405,16 @@ export class GrpcOfficialSource implements ChatSource {
   }
 
   async stop(): Promise<void> {
-    this.stopped = true;
     this.generation += 1;
+    await this.stopInternal();
+  }
+
+  private async stopInternal(): Promise<void> {
+    this.stopped = true;
+    if (this.fetchAbortController) {
+      this.fetchAbortController.abort();
+      this.fetchAbortController = null;
+    }
     if (this.stream) {
       try {
         this.stream.removeAllListeners();
@@ -406,14 +434,73 @@ export class GrpcOfficialSource implements ChatSource {
     }
   }
 
-  private async fetchLiveChatIdByVideoId(videoId: string): Promise<string> {
+  private async fetchLiveChatIdByVideoId(
+    videoId: string,
+    externalSignal?: AbortSignal,
+  ): Promise<string> {
     this.quotaUnitsUsed += 1;
     const url = new URL('https://www.googleapis.com/youtube/v3/videos');
     url.searchParams.set('part', 'liveStreamingDetails');
     url.searchParams.set('id', videoId);
     url.searchParams.set('key', this.apiKey);
 
-    const res = await this.fetchFn(url);
+    const reqAbort = new AbortController();
+    const onExternalAbort = () => reqAbort.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        reqAbort.abort();
+      } else {
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+    const timer =
+      this.fetchTimeoutMs > 0 && Number.isFinite(this.fetchTimeoutMs)
+        ? setTimeout(() => reqAbort.abort(), this.fetchTimeoutMs)
+        : undefined;
+
+    let res: Response;
+    try {
+      const fetchPromise = this.fetchFn(url, { signal: reqAbort.signal });
+      fetchPromise.catch(() => undefined);
+      res = await new Promise<Response>((resolve, reject) => {
+        let settled = false;
+        const onAbort = () => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          reject(new Error('Búsqueda de activeLiveChatId abortada o fuera de tiempo'));
+        };
+        if (reqAbort.signal.aborted) {
+          onAbort();
+          return;
+        }
+        reqAbort.signal.addEventListener('abort', onAbort, { once: true });
+        fetchPromise.then(
+          (value) => {
+            if (settled) {
+              return;
+            }
+            settled = true;
+            reqAbort.signal.removeEventListener('abort', onAbort);
+            resolve(value);
+          },
+          (err) => {
+            if (settled) {
+              return;
+            }
+            settled = true;
+            reqAbort.signal.removeEventListener('abort', onAbort);
+            reject(err);
+          },
+        );
+      });
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+      externalSignal?.removeEventListener('abort', onExternalAbort);
+    }
     if (!res.ok) {
       const msg = `Error YouTube videos.list (${res.status}) al buscar activeLiveChatId`;
       if (res.status === 400 || res.status === 401 || res.status === 403 || res.status === 404) {
@@ -456,6 +543,9 @@ export class GrpcOfficialSource implements ChatSource {
     if (rawType === 'TEXT_MESSAGE_EVENT' || rawType === '1') {
       kind = 'text';
       text = snippet.text_message_details?.message_text ?? text;
+      if (!text.trim()) {
+        return null;
+      }
     } else if (rawType === 'SUPER_CHAT_EVENT' || rawType === '15') {
       kind = 'superchat';
       isSuperChat = true;

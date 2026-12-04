@@ -171,7 +171,10 @@ test.describe('YT Chat TTS Dock & Player E2E', () => {
     expect(stateWithPwd.config.filters.maxEmojiCount).toBe(4);
     expect(stateWithPwd.config.filters.blockedWords).toEqual(['palabrotas', 'spamlink']);
 
-    // Explicitly clear stored OBS password
+    // Explicitly clear stored OBS password while verifying streamAudioEnabled and other settings survive partial patches/mutes
+    await dockPage.locator('#btn-stream-audio').click();
+    await expect(dockPage.locator('#pill-audio-route')).toHaveText('Salida: Directo + Audífonos');
+
     await dockPage.locator('#chk-obs-clear-password').check();
     await dockPage.locator('#btn-save-settings').click();
     await expect(dockPage.locator('#chk-obs-clear-password')).toBeDisabled();
@@ -179,6 +182,16 @@ test.describe('YT Chat TTS Dock & Player E2E', () => {
       'placeholder',
       'Opcional',
     );
+    await expect(dockPage.locator('#pill-audio-route')).toHaveText('Salida: Directo + Audífonos');
+
+    const stateAfterSave = await (await dockPage.request.get('/api/state')).json();
+    expect(stateAfterSave.config.obs.streamAudioEnabled).toBe(true);
+    expect(stateAfterSave.config.filters.blockedWords).toEqual(['palabrotas', 'spamlink']);
+    expect(stateAfterSave.config.tts.volume).toBeCloseTo(0.65, 2);
+
+    // Run another WCAG scan with settings expanded and live feed populated
+    const expandedAxe = await new AxeBuilder({ page: dockPage }).analyze();
+    expect(expandedAxe.violations).toEqual([]);
 
     // Check 380px OBS Dock width layout without horizontal overflow
     await dockPage.setViewportSize({ width: 380, height: 760 });

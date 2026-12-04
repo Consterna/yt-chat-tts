@@ -598,6 +598,8 @@ describe('SapiFallbackProvider', () => {
       expect(res.provider).toBe('sapi');
       expect(res.mimeType).toBe('audio/wav');
       expect(res.buffer.byteLength).toBeGreaterThan(1000);
+      expect(res.buffer.subarray(0, 4).toString('ascii')).toBe('RIFF');
+      expect(res.buffer.readUInt32LE(4)).toBe(res.buffer.byteLength - 8);
       await provider.dispose();
     },
     15_000,
@@ -663,5 +665,98 @@ describe('SapiFallbackProvider', () => {
       }),
     ).rejects.toThrow(/desechado/i);
     expect(spawnCount).toBe(1);
+  });
+
+  it('rejects immediately if worker stdin is destroyed/non-writable', async () => {
+    const spawnFn: SapiSpawnFn = () => {
+      const stdin = new PassThrough();
+      stdin.destroy();
+      const stdout = new PassThrough();
+      const child: any = new EventEmitter();
+      child.stdin = stdin;
+      child.stdout = stdout;
+      child.stderr = new PassThrough();
+      child.exitCode = null;
+      child.kill = vi.fn();
+      return child;
+    };
+
+    const provider = new SapiFallbackProvider({
+      platform: 'win32',
+      timeoutMs: 5_000,
+      spawnFn,
+    });
+
+    await expect(
+      provider.synthesize({
+        text: 'Fallo inmediato',
+        voice: 'es-CO-GonzaloNeural',
+        rate: '+0%',
+        pitch: '+0Hz',
+      }),
+    ).rejects.toThrow(/stdin no disponible/i);
+
+    await provider.dispose();
+  });
+
+  it('ignores delayed exit from a timed-out discarded worker so next worker completes cleanly', async () => {
+    let spawnCount = 0;
+
+    const spawnFn: SapiSpawnFn = () => {
+      spawnCount += 1;
+      const mySpawn = spawnCount;
+      const stdin = new PassThrough();
+      const stdout = new PassThrough();
+      const child: any = new EventEmitter();
+      child.stdin = stdin;
+      child.stdout = stdout;
+      child.stderr = new PassThrough();
+      child.exitCode = null;
+      child.kill = () => {
+        setTimeout(() => {
+          child.exitCode = 1;
+          child.emit('exit', 1, 'SIGKILL');
+        }, 25);
+      };
+
+      const rl = readline.createInterface({ input: stdin, terminal: false });
+      rl.on('line', async (line) => {
+        const req = JSON.parse(line);
+        if (mySpawn === 1) {
+          return;
+        }
+        await new Promise((r) => setTimeout(r, 55));
+        await fs.writeFile(req.outPath, Buffer.from('WORKER2_OK'));
+        stdout.write(JSON.stringify({ id: req.id, ok: true }) + '\n');
+      });
+
+      return child;
+    };
+
+    const provider = new SapiFallbackProvider({
+      platform: 'win32',
+      timeoutMs: 120,
+      spawnFn,
+    });
+
+    await expect(
+      provider.synthesize({
+        text: 'Timeout 1',
+        voice: 'es-CO-GonzaloNeural',
+        rate: '+0%',
+        pitch: '+0Hz',
+      }),
+    ).rejects.toThrow(/timeout tras 120ms/);
+
+    const res2 = await provider.synthesize({
+      text: 'Debe sobrevivir al exit tardío del worker 1',
+      voice: 'es-CO-GonzaloNeural',
+      rate: '+0%',
+      pitch: '+0Hz',
+    });
+    expect(spawnCount).toBe(2);
+    expect(res2.buffer.toString()).toBe('WORKER2_OK');
+
+    await provider.dispose();
   });
 });

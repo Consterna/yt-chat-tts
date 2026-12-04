@@ -265,16 +265,30 @@ export async function buildServer(options: ServerOptions): Promise<FastifyInstan
     if (cachedVoices) {
       return { voices: cachedVoices };
     }
+    let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
     try {
       const { listVoices } = await import('edge-tts-universal');
+      const remotePromise = listVoices();
+      remotePromise.catch(() => undefined);
       const remote = await Promise.race([
-        listVoices(),
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), 4_000)),
+        remotePromise,
+        new Promise<null>((resolve) => {
+          timeoutTimer = setTimeout(() => resolve(null), 4_000);
+          timeoutTimer.unref?.();
+        }),
       ]);
       if (Array.isArray(remote) && remote.length > 0) {
         cachedVoices = remote
           .filter((v) => v.Locale.startsWith('es-') || v.Locale.startsWith('en-'))
-          .slice(0, 80)
+          .sort((a, b) => {
+            const aEs = a.Locale.startsWith('es-') ? 0 : 1;
+            const bEs = b.Locale.startsWith('es-') ? 0 : 1;
+            if (aEs !== bEs) {
+              return aEs - bEs;
+            }
+            return a.ShortName.localeCompare(b.ShortName);
+          })
+          .slice(0, 120)
           .map((v) => ({
             ShortName: v.ShortName,
             FriendlyName: `${v.ShortName} (${v.Gender})`,
@@ -286,6 +300,10 @@ export async function buildServer(options: ServerOptions): Promise<FastifyInstan
       }
     } catch {
       // Offline fallback below
+    } finally {
+      if (timeoutTimer !== undefined) {
+        clearTimeout(timeoutTimer);
+      }
     }
     return { voices: FALLBACK_VOICES };
   });

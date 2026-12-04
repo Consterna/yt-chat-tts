@@ -321,6 +321,67 @@ describe('GrpcOfficialSource', () => {
     await source.stop();
   });
 
+  it('aborts in-flight videos.list fetch on stop() and ignores empty TEXT_MESSAGE_EVENT', async () => {
+    let observedSignal: AbortSignal | undefined;
+    const streamHolder = { current: null as FakeGrpcStream | null };
+
+    const hangingFetchSource = new GrpcOfficialSource({
+      apiKey: 'key',
+      fetchFn: (_url, init) => {
+        observedSignal = init?.signal ?? undefined;
+        return new Promise<Response>(() => {});
+      },
+    });
+
+    const startPromise = hangingFetchSource.start('dQw4w9WgXcQ', {
+      onEvent: () => {},
+      onStatus: () => {},
+    });
+    await expect.poll(() => observedSignal !== undefined).toBe(true);
+    await hangingFetchSource.stop();
+    expect(observedSignal?.aborted).toBe(true);
+    await expect(startPromise).resolves.toBeUndefined();
+
+    const events: ChatEvent[] = [];
+    const emptyMsgSource = new GrpcOfficialSource({
+      apiKey: 'key',
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            items: [{ liveStreamingDetails: { activeLiveChatId: 'Cg_LIVE_CHAT_ID_TEST' } }],
+          }),
+          { status: 200 },
+        ),
+      clientFactory: async () => ({
+        StreamList() {
+          const s = new FakeGrpcStream();
+          streamHolder.current = s;
+          return s;
+        },
+        close() {},
+      }),
+    });
+
+    await emptyMsgSource.start('dQw4w9WgXcQ', {
+      onEvent: (e) => events.push(e),
+      onStatus: () => {},
+    });
+    streamHolder.current?.emit('data', {
+      items: [
+        {
+          id: 'empty-text-1',
+          snippet: {
+            type: 'TEXT_MESSAGE_EVENT',
+            published_at: new Date().toISOString(),
+            text_message_details: { message_text: '   ' },
+          },
+        },
+      ],
+    });
+    expect(events).toHaveLength(0);
+    await emptyMsgSource.stop();
+  });
+
   it('throws FatalSourceError on missing apiKey, invalid targets, HTTP 403, and fatal gRPC codes', async () => {
     const noKeySource = new GrpcOfficialSource({ apiKey: '' });
     await expect(
@@ -506,7 +567,28 @@ describe('InnerTubeSource', () => {
     expect(events[0]?.authorName).toBe('Usuario'); // N/A replaced
     expect(events[0]?.authorId).toBe(''); // undefined authorId protected
 
+    // 3) Malformed node without id should be ignored
+    const noIdMsg = new FakeLiveChatTextMessage('sin id');
+    (noIdMsg as { id?: string }).id = undefined;
+    fakeChatEmitter.emit('chat-update', new FakeAddChatItemAction(noIdMsg));
+    expect(events).toHaveLength(1);
+
     await source.stop();
+  });
+
+  it('aborts hanging InnerTube connection immediately on stop()', async () => {
+    const source = new InnerTubeSource({
+      youtubeiLoader: () => new Promise(() => {}),
+      connectTimeoutMs: 10_000,
+    });
+
+    const startPromise = source.start('dQw4w9WgXcQ', {
+      onEvent: () => {},
+      onStatus: () => {},
+    });
+
+    await source.stop();
+    await expect(startPromise).resolves.toBeUndefined();
   });
 });
 
@@ -912,6 +994,154 @@ describe('HybridChatSource', () => {
       onStatus: () => {},
     });
     expect(hybrid.getStatus().resolvedVideoId).toBeNull();
+    await hybrid.stop();
+  });
+
+  it('does NOT fall back to gRPC on unresolved @handle errors and clears old reconnectTimer on recovery', async () => {
+    vi.useFakeTimers();
+    let innertubeStarts = 0;
+    let grpcStarts = 0;
+
+    const unresolvedHandleInnertube: ChatSource = {
+      name: 'innertube',
+      async start(_t, cb) {
+        innertubeStarts += 1;
+        cb.onError?.(new Error('Canal aún no inicia transmisión'));
+      },
+      async stop() {},
+    };
+
+    const hybridUnresolved = new HybridChatSource({
+      apiKey: 'test-key',
+      baseBackoffMs: 20,
+      maxBackoffMs: 40,
+      maxInnertubeFailures: 1,
+      innertubeFactory: () => unresolvedHandleInnertube,
+      grpcFactory: () => ({
+        name: 'grpc',
+        async start() {
+          grpcStarts += 1;
+        },
+        async stop() {},
+      }),
+    });
+
+    await hybridUnresolved.start('@UnresolvedLive', 'auto', {
+      onEvent: () => {},
+      onStatus: () => {},
+    });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(grpcStarts).toBe(0);
+    expect(innertubeStarts).toBeGreaterThanOrEqual(2);
+    expect(hybridUnresolved.getStatus().state).toBe('reconnecting');
+    await hybridUnresolved.stop();
+
+    // Verify recovery cancels a pending grpc reconnectTimer
+    let recoverInnertubeStarts = 0;
+    let recoverGrpcStarts = 0;
+    let innertubeShouldFail = true;
+
+    const hybridRecovery = new HybridChatSource({
+      apiKey: 'test-key',
+      baseBackoffMs: 5_000,
+      maxBackoffMs: 10_000,
+      maxInnertubeFailures: 1,
+      innertubeCooldownMs: 2_000,
+      innertubeFactory: () => ({
+        name: 'innertube',
+        async start(t, cb) {
+          recoverInnertubeStarts += 1;
+          if (innertubeShouldFail) {
+            cb.onError?.(new Error('Temporary 429'));
+          } else {
+            cb.onStatus({
+              state: 'connected',
+              activeProvider: 'innertube',
+              target: t,
+              resolvedVideoId: t,
+              message: 'Recovered',
+              reconnectAttempts: 0,
+              quotaUnitsUsed: 0,
+            });
+          }
+        },
+        async stop() {},
+      }),
+      grpcFactory: () => ({
+        name: 'grpc',
+        async start(_t, cb) {
+          recoverGrpcStarts += 1;
+          // gRPC fails and schedules a 5_000ms reconnectTimer
+          cb.onError?.(new Error('Transient gRPC error'));
+        },
+        async stop() {},
+      }),
+    });
+
+    await hybridRecovery.start('dQw4w9WgXcQ', 'auto', {
+      onEvent: () => {},
+      onStatus: () => {},
+    });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(recoverGrpcStarts).toBe(1);
+
+    // At 2_000ms recovery fires and switches back to healthy innertube;
+    // the 5_000ms grpc reconnectTimer must be cleared and never clobber innertube!
+    innertubeShouldFail = false;
+    await vi.advanceTimersByTimeAsync(7_000);
+    expect(recoverInnertubeStarts).toBe(2);
+    expect(recoverGrpcStarts).toBe(1);
+    expect(hybridRecovery.getStatus().activeProvider).toBe('innertube');
+    expect(hybridRecovery.getStatus().state).toBe('connected');
+
+    vi.useRealTimers();
+    await hybridRecovery.stop();
+  });
+
+  it('clears innertubeRecoveryTimer when gRPC fails with FatalSourceError in auto mode', async () => {
+    vi.useFakeTimers();
+    let innertubeStarts = 0;
+    let grpcStarts = 0;
+
+    const hybrid = new HybridChatSource({
+      apiKey: 'test-key',
+      baseBackoffMs: 10,
+      maxInnertubeFailures: 1,
+      innertubeCooldownMs: 2_000,
+      innertubeFactory: () => ({
+        name: 'innertube',
+        async start(_t, cb) {
+          innertubeStarts += 1;
+          cb.onError?.(new Error('429'));
+        },
+        async stop() {},
+      }),
+      grpcFactory: () => ({
+        name: 'grpc',
+        async start(_t, cb) {
+          grpcStarts += 1;
+          cb.onError?.(new FatalSourceError('Quota exhausted'));
+        },
+        async stop() {},
+      }),
+    });
+
+    await hybrid.start('dQw4w9WgXcQ', 'auto', {
+      onEvent: () => {},
+      onStatus: () => {},
+    });
+
+    await vi.advanceTimersByTimeAsync(100);
+    expect(innertubeStarts).toBe(1);
+    expect(grpcStarts).toBe(1);
+    expect(hybrid.getStatus().state).toBe('error');
+
+    // Advancing past innertubeCooldownMs must NOT re-trigger InnerTube after a fatal gRPC error
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(innertubeStarts).toBe(1);
+    expect(hybrid.getStatus().state).toBe('error');
+
+    vi.useRealTimers();
     await hybrid.stop();
   });
 });

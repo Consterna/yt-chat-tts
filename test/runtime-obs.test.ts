@@ -254,6 +254,18 @@ describe('RuntimeController lifecycle, cancellation, mute_user, and ActionBus', 
     expect(snap.queue.some((q) => q.event.authorName === 'SpamUser')).toBe(false);
     expect(snap.currentSpeech?.item.event.id).toBe('c1');
     expect(wsEvents.some((e) => e.type === 'stop_audio')).toBe(true);
+    expect(snap.recentMessages.find((r) => r.event.id === 's1')).toMatchObject({
+      status: 'filtered',
+      reason: 'blocked_user',
+    });
+
+    // Normal skip on active currentSpeech (c1) marks recentMessages as dropped (skipped)
+    await runtime.handleClientMessage({ type: 'skip', itemId: 'c1' });
+    await runtime.handleClientMessage({ type: 'skip' });
+    expect(runtime.getSnapshot().recentMessages.find((r) => r.event.id === 'c1')).toMatchObject({
+      status: 'dropped',
+      reason: 'skipped',
+    });
 
     // player_status emits only when count changes, and snapshot has redacted obs.password
     runtime.setPlayerCount(1);
@@ -452,5 +464,200 @@ describe('ObsBridge epoch/seq, monitor sync, and exponential backoff', () => {
     );
 
     await expect(Promise.all([runtime.stop(), runtime.stop()])).resolves.toBeDefined();
+  });
+
+  it('does not block mute_user/updateConfig on slow InnerTube/ObsBridge start and aborts on stop()', async () => {
+    const { InnerTubeSource } = await import('../src/sources/innertube-source.js');
+    let obsDisconnected = false;
+
+    const hangingObsClient: ObsClientLike = {
+      connect: () => new Promise(() => {}),
+      disconnect: async () => {
+        obsDisconnected = true;
+      },
+      call: async () => ({ monitorType: OBS_MONITOR_ONLY }) as any,
+      on: () => hangingObsClient,
+      removeAllListeners: () => hangingObsClient,
+    };
+
+    const configStore = new ConfigStore({
+      dbPath: ':memory:',
+      envDefaults: {
+        target: 'dQw4w9WgXcQ',
+        sourceMode: 'innertube',
+        obs: { enabled: true },
+      },
+    });
+    const chatSource = new HybridChatSource({
+      innertubeFactory: () =>
+        new InnerTubeSource({
+          youtubeiLoader: () => new Promise(() => {}),
+          connectTimeoutMs: 10_000,
+        }),
+    });
+    const ttsManager = new TtsManager({
+      edgeProvider: {
+        name: 'edge',
+        synthesize: async () => ({
+          buffer: Buffer.from('a'),
+          mimeType: 'audio/mpeg',
+          provider: 'edge',
+        }),
+      },
+    });
+    const obsBridge = new ObsBridge({
+      connectTimeoutMs: 5_000,
+      reconnectMs: 5_000,
+      clientFactory: () => hangingObsClient,
+    });
+
+    const runtime = new RuntimeController({ configStore, chatSource, ttsManager, obsBridge });
+    const startPromise = runtime.start();
+
+    // Wait one tick so start() launches both slow InnerTube and slow ObsBridge
+    await new Promise((r) => setTimeout(r, 15));
+
+    // mute_user and updateConfig (non-source/non-obs fields) resolve immediately despite hanging connections
+    const mutedResult = await Promise.race([
+      runtime
+        .handleClientMessage({ type: 'mute_user', authorName: 'FastMuteUser' })
+        .then(() => 'done'),
+      new Promise((r) => setTimeout(() => r('timeout'), 150)),
+    ]);
+    expect(mutedResult).toBe('done');
+    expect(runtime.getSnapshot().config.filters.blockedUsers).toContain('FastMuteUser');
+
+    const patchResult = await Promise.race([
+      runtime.updateConfig({ tts: { volume: 0.5 } }).then((c) => c.tts.volume),
+      new Promise((r) => setTimeout(() => r('timeout'), 150)),
+    ]);
+    expect(patchResult).toBe(0.5);
+
+    // runtime.stop() aborts hanging InnerTube and ObsBridge connections promptly without waiting for timeouts
+    const stopResult = await Promise.race([
+      runtime.stop().then(() => 'stopped'),
+      new Promise((r) => setTimeout(() => r('timeout'), 300)),
+    ]);
+    expect(stopResult).toBe('stopped');
+    await expect(startPromise).resolves.toBeUndefined();
+    expect(obsDisconnected).toBe(true);
+  });
+
+  it('times out hanging ObsBridge.connect() via connectTimeoutMs and schedules reconnect', async () => {
+    let connectAttempts = 0;
+    const client: ObsClientLike = {
+      connect: () => {
+        connectAttempts += 1;
+        return new Promise(() => {});
+      },
+      disconnect: async () => {},
+      call: async () => ({ monitorType: OBS_MONITOR_ONLY }) as any,
+      on: () => client,
+      removeAllListeners: () => client,
+    };
+
+    const bridge = new ObsBridge({
+      connectTimeoutMs: 25,
+      reconnectMs: 25,
+      maxReconnectMs: 50,
+      clientFactory: () => client,
+    });
+
+    const logs: string[] = [];
+    await bridge.start(
+      {
+        enabled: true,
+        url: 'ws://127.0.0.1:4455',
+        password: '',
+        playerInputName: 'P',
+        signalInputName: 'S',
+        streamAudioEnabled: false,
+      },
+      {
+        onConnectionChange: () => {},
+        onHotkeyAction: () => {},
+        onLog: (_lvl, msg) => logs.push(msg),
+      },
+    );
+
+    await expect.poll(() => connectAttempts, { timeout: 1_000 }).toBeGreaterThanOrEqual(2);
+    expect(logs.some((m) => m.includes('timeout'))).toBe(true);
+    await bridge.stop();
+  });
+
+  it('preserves custom settings across mute_user, partial updateConfig, and OBS monitor sync', async () => {
+    const fakeSource: ChatSource = {
+      name: 'mock',
+      async start() {},
+      async stop() {},
+    };
+    const obsClient = new MockObsClient();
+    obsClient.monitorType = OBS_MONITOR_AND_OUTPUT;
+
+    const configStore = new ConfigStore({
+      dbPath: ':memory:',
+      envDefaults: {
+        target: 'mock',
+        sourceMode: 'mock',
+        tts: {
+          volume: 0.45,
+          voice: 'es-MX-JorgeNeural',
+          maxQueueSize: 15,
+        },
+        filters: {
+          blockedWords: ['groseria'],
+          cooldownMs: 8_000,
+          readMembersOnly: true,
+        },
+        obs: {
+          enabled: true,
+          url: 'ws://192.168.1.50:4455',
+          playerInputName: 'CustomPlayer',
+          signalInputName: 'CustomSignal',
+          streamAudioEnabled: true,
+        },
+      },
+    });
+
+    const runtime = new RuntimeController({
+      configStore,
+      chatSource: new HybridChatSource({ mockFactory: () => fakeSource }),
+      ttsManager: new TtsManager({
+        edgeProvider: {
+          name: 'edge',
+          synthesize: async () => ({
+            buffer: Buffer.from('x'),
+            mimeType: 'audio/mpeg',
+            provider: 'edge',
+          }),
+        },
+      }),
+      obsBridge: new ObsBridge({ clientFactory: () => obsClient }),
+    });
+
+    await runtime.start();
+    await runtime.handleClientMessage({ type: 'mute_user', authorName: 'Troll99' });
+    await runtime.updateConfig({ tts: { speakAuthor: false } });
+    obsClient.emit('InputAudioMonitorTypeChanged', {
+      inputName: 'CustomPlayer',
+      monitorType: OBS_MONITOR_ONLY,
+    });
+    await new Promise((r) => setTimeout(r, 30));
+
+    const snap = runtime.getSnapshot();
+    expect(snap.config.tts.volume).toBe(0.45);
+    expect(snap.config.tts.voice).toBe('es-MX-JorgeNeural');
+    expect(snap.config.tts.maxQueueSize).toBe(15);
+    expect(snap.config.tts.speakAuthor).toBe(false);
+    expect(snap.config.filters.blockedUsers).toContain('Troll99');
+    expect(snap.config.filters.blockedWords).toEqual(['groseria']);
+    expect(snap.config.filters.cooldownMs).toBe(8_000);
+    expect(snap.config.filters.readMembersOnly).toBe(true);
+    expect(snap.config.obs.url).toBe('ws://192.168.1.50:4455');
+    expect(snap.config.obs.playerInputName).toBe('CustomPlayer');
+    expect(snap.config.obs.signalInputName).toBe('CustomSignal');
+    expect(snap.config.obs.streamAudioEnabled).toBe(false);
+
+    await runtime.stop();
   });
 });

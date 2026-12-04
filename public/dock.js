@@ -163,6 +163,22 @@ function sendWs(msg) {
   return false;
 }
 
+async function sendControl(type, payload = {}) {
+  if (sendWs({ type, ...payload })) {
+    return true;
+  }
+  try {
+    const res = await fetch(`/api/control/${encodeURIComponent(type)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
 function renderPlayerBanner(playerCount) {
   if (els.playerBanner) {
     els.playerBanner.classList.toggle('hidden', Number(playerCount) > 0);
@@ -235,19 +251,27 @@ function isUserBlocked(authorName, authorId) {
   });
 }
 
+function setMuteButtonState(btn, blocked) {
+  const authorName = btn.dataset.authorName || '';
+  btn.disabled = blocked;
+  btn.textContent = blocked ? 'Silenciado' : 'Silenciar';
+  btn.setAttribute(
+    'aria-label',
+    blocked ? `Silenciado: ${authorName}` : `Silenciar usuario ${authorName}`,
+  );
+}
+
 function syncMuteButtons() {
   if (!els.feedList) return;
   const buttons = els.feedList.querySelectorAll('.btn-mute-user');
   for (const btn of buttons) {
     const blocked = isUserBlocked(btn.dataset.authorName, btn.dataset.authorId);
-    btn.disabled = blocked;
-    btn.textContent = blocked ? 'Silenciado' : 'Silenciar';
+    setMuteButtonState(btn, blocked);
   }
 }
 
 async function muteUser(authorName, authorId, btn) {
-  btn.disabled = true;
-  btn.textContent = 'Silenciado';
+  setMuteButtonState(btn, true);
 
   if (sendWs({ type: 'mute_user', authorName, authorId })) {
     if (!isUserBlocked(authorName, authorId)) {
@@ -267,8 +291,7 @@ async function muteUser(authorName, authorId, btn) {
     if (!res.ok) {
       const err = await res.json().catch(() => ({ error: 'Error al silenciar usuario' }));
       showToast('error', err.error ?? 'Error al silenciar usuario');
-      btn.disabled = false;
-      btn.textContent = 'Silenciar';
+      setMuteButtonState(btn, false);
       return;
     }
     if (!isUserBlocked(authorName, authorId)) {
@@ -278,8 +301,7 @@ async function muteUser(authorName, authorId, btn) {
     showToast('info', `Usuario "${authorName}" silenciado`);
   } catch {
     showToast('error', 'No se pudo conectar para silenciar usuario');
-    btn.disabled = false;
-    btn.textContent = 'Silenciar';
+    setMuteButtonState(btn, false);
   }
 }
 
@@ -314,10 +336,8 @@ function createMessageNode(event, bodyText, tagText, options = {}) {
     muteBtn.className = 'btn-mute-user';
     muteBtn.dataset.authorName = event.authorName;
     muteBtn.dataset.authorId = event.authorId || '';
-    muteBtn.setAttribute('aria-label', `Silenciar usuario ${event.authorName}`);
     const blocked = isUserBlocked(event.authorName, event.authorId);
-    muteBtn.disabled = blocked;
-    muteBtn.textContent = blocked ? 'Silenciado' : 'Silenciar';
+    setMuteButtonState(muteBtn, blocked);
     muteBtn.addEventListener('click', () => {
       void muteUser(event.authorName, event.authorId, muteBtn);
     });
@@ -343,6 +363,7 @@ function renderFeed(items) {
   els.feedList.replaceChildren();
   const seen = new Set();
   const reversed = [...items].reverse();
+  let rendered = 0;
   for (const entry of reversed) {
     if (entry.event?.id) {
       if (seen.has(entry.event.id)) {
@@ -351,6 +372,10 @@ function renderFeed(items) {
       seen.add(entry.event.id);
     }
     els.feedList.appendChild(createFeedNode(entry));
+    rendered += 1;
+    if (rendered >= 100) {
+      break;
+    }
   }
 }
 
@@ -368,8 +393,7 @@ function prependFeed(entry) {
     const muteBtn = existing.querySelector('.btn-mute-user');
     if (muteBtn) {
       const blocked = isUserBlocked(entry.event.authorName, entry.event.authorId);
-      muteBtn.disabled = blocked;
-      muteBtn.textContent = blocked ? 'Silenciado' : 'Silenciar';
+      setMuteButtonState(muteBtn, blocked);
     }
     return;
   }
@@ -399,7 +423,16 @@ function applyConfigToForm(config, hasObsPassword = false) {
   setFieldIfClean(els.sourceModeSelect, 'value', config.sourceMode ?? 'auto');
 
   currentVoice = config.tts.voice;
-  if (els.voiceSelect && els.voiceSelect.options.length > 0 && !dirtyFields.has('voice-select')) {
+  if (els.voiceSelect && !dirtyFields.has('voice-select')) {
+    const hasVoiceOption = Array.from(els.voiceSelect.options).some(
+      (opt) => opt.value === currentVoice,
+    );
+    if (!hasVoiceOption && currentVoice) {
+      const tempOpt = document.createElement('option');
+      tempOpt.value = currentVoice;
+      tempOpt.textContent = currentVoice;
+      els.voiceSelect.prepend(tempOpt);
+    }
     els.voiceSelect.value = currentVoice;
   }
   setFieldIfClean(els.engineModeSelect, 'value', config.tts.engineMode);
@@ -470,7 +503,11 @@ async function patchConfig(patch) {
     });
     if (!res.ok) {
       const err = await res.json().catch(() => ({ error: 'Error al guardar' }));
-      showToast('error', err.error ?? 'Error al guardar configuración');
+      const detail = err.issues?.[0]?.message;
+      const msg = detail
+        ? `${err.error ?? 'Error al guardar configuración'}: ${detail}`
+        : (err.error ?? 'Error al guardar configuración');
+      showToast('error', msg);
       return null;
     }
     const updated = await res.json();
@@ -625,10 +662,10 @@ els.settingsForm?.addEventListener('submit', async (event) => {
   }
 });
 
-els.btnPause?.addEventListener('click', () => sendWs({ type: 'toggle_pause' }));
-els.btnSkip?.addEventListener('click', () => sendWs({ type: 'skip' }));
-els.btnClear?.addEventListener('click', () => sendWs({ type: 'clear_queue' }));
-els.btnStreamAudio?.addEventListener('click', () => sendWs({ type: 'toggle_stream_audio' }));
+els.btnPause?.addEventListener('click', () => void sendControl('toggle_pause'));
+els.btnSkip?.addEventListener('click', () => void sendControl('skip'));
+els.btnClear?.addEventListener('click', () => void sendControl('clear_queue'));
+els.btnStreamAudio?.addEventListener('click', () => void sendControl('toggle_stream_audio'));
 
 function connectWs() {
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -683,6 +720,5 @@ function connectWs() {
   });
 }
 
-void loadVoices().then(() => {
-  connectWs();
-});
+connectWs();
+void loadVoices();

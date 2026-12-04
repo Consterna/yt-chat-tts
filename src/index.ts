@@ -71,7 +71,14 @@ export async function main(): Promise<void> {
   });
 
   const server = await buildServer({ runtime });
-  await server.listen({ port: cli.port, host: cli.host });
+  try {
+    await server.listen({ port: cli.port, host: cli.host });
+  } catch (err) {
+    await server.close().catch(() => undefined);
+    await runtime.stop().catch(() => undefined);
+    throw err;
+  }
+
   const runtimeStartPromise = runtime.start().catch((err) => {
     console.error('Failed to start runtime controller:', err);
   });
@@ -86,9 +93,7 @@ export async function main(): Promise<void> {
       return;
     }
     shuttingDown = true;
-    await server.close().catch(() => undefined);
-    await runtime.stop().catch(() => undefined);
-    await Promise.allSettled([runtimeStartPromise]);
+    await Promise.allSettled([server.close(), runtime.stop(), runtimeStartPromise]);
     process.exit(0);
   };
 

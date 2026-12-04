@@ -183,6 +183,8 @@ export class HybridChatSource {
 
     const currentToken = ++this.launchToken;
     this.handlingFailureToken = null;
+    this.clearReconnectTimer();
+    this.clearHealthyResetTimer();
     await this.stopActiveSource();
 
     if (this.stopped || currentToken !== this.launchToken) {
@@ -247,6 +249,9 @@ export class HybridChatSource {
           if (nextStatus.state === 'connected') {
             this.clearHealthyResetTimer();
             const timer = setTimeout(() => {
+              if (this.stopped || currentToken !== this.launchToken) {
+                return;
+              }
               this.consecutiveFailures = 0;
               this.healthyResetTimer = null;
               this.status.reconnectAttempts = 0;
@@ -322,6 +327,7 @@ export class HybridChatSource {
       parsedTarget?.kind === 'liveChatId';
 
     if (isFatal && !isLiveChatIdAutoFallback) {
+      this.clearInnertubeRecoveryTimer();
       this.publishStatus({
         ...this.status,
         state: 'error',
@@ -332,10 +338,16 @@ export class HybridChatSource {
       return;
     }
 
+    const grpcCanHandleTarget =
+      Boolean(this.lastResolvedVideoId) ||
+      parsedTarget?.kind === 'videoId' ||
+      parsedTarget?.kind === 'liveChatId';
+
     const canFallbackToGrpc =
       this.currentMode === 'auto' &&
       failedProvider === 'innertube' &&
       Boolean(this.apiKey) &&
+      grpcCanHandleTarget &&
       (this.consecutiveFailures >= this.maxInnertubeFailures || isLiveChatIdAutoFallback);
 
     if (canFallbackToGrpc) {

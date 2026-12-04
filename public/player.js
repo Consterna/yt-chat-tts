@@ -20,7 +20,9 @@ const els = {
 
 let ws = null;
 let reconnectTimer = null;
+let toastTimer = null;
 let currentSpeech = null;
+let activeAudioItemId = null;
 let pendingAutoplaySpeech = null;
 let playbackGen = 0;
 let selectedSinkId = localStorage.getItem('yt_chat_tts_sink_id') || '';
@@ -36,6 +38,16 @@ function showToast(level, message) {
   } catch {
     // Ignore unsupported popover environment
   }
+  if (toastTimer) {
+    clearTimeout(toastTimer);
+  }
+  toastTimer = setTimeout(() => {
+    try {
+      els.toast.hidePopover();
+    } catch {
+      // Ignore hide failure
+    }
+  }, 5_000);
 }
 
 els.toastClose?.addEventListener('click', () => {
@@ -94,7 +106,9 @@ async function playSpeech(speech) {
   if (!els.audio || !speech) return;
   const myGen = ++playbackGen;
   currentSpeech = speech;
+  activeAudioItemId = null;
   pendingAutoplaySpeech = null;
+  els.audio.pause();
   renderNowPlaying(speech);
   await applySinkIdIfSupported();
 
@@ -102,6 +116,7 @@ async function playSpeech(speech) {
     return;
   }
 
+  activeAudioItemId = speech.item.id;
   els.audio.src = speech.audioUrl;
   try {
     await els.audio.play();
@@ -120,11 +135,12 @@ async function playSpeech(speech) {
       return;
     }
     const reason = err instanceof Error ? err.message : 'Error al reproducir audio';
-    showToast('warn', reason);
     if (!currentSpeech || currentSpeech.item.id !== speech.item.id) {
       return;
     }
+    showToast('warn', reason);
     sendWs({ type: 'playback_error', itemId: speech.item.id, reason });
+    activeAudioItemId = null;
     currentSpeech = null;
     renderNowPlaying(null);
   }
@@ -136,7 +152,9 @@ function stopCurrentPlayback(itemId) {
   }
   playbackGen += 1;
   pendingAutoplaySpeech = null;
+  activeAudioItemId = null;
   currentSpeech = null;
+  els.autoplayBanner?.classList.add('hidden');
   renderNowPlaying(null);
   if (els.audio) {
     els.audio.pause();
@@ -147,16 +165,19 @@ function stopCurrentPlayback(itemId) {
 
 els.audio?.addEventListener('ended', () => {
   const finished = currentSpeech;
+  if (!finished || activeAudioItemId !== finished.item.id) {
+    return;
+  }
+  activeAudioItemId = null;
   currentSpeech = null;
   renderNowPlaying(null);
-  if (finished) {
-    sendWs({ type: 'playback_ended', itemId: finished.item.id });
-  }
+  sendWs({ type: 'playback_ended', itemId: finished.item.id });
 });
 
 els.audio?.addEventListener('error', () => {
   const failed = currentSpeech;
-  if (!failed || !els.audio?.getAttribute('src')) return;
+  if (!failed || activeAudioItemId !== failed.item.id || !els.audio?.getAttribute('src')) return;
+  activeAudioItemId = null;
   currentSpeech = null;
   renderNowPlaying(null);
   sendWs({
@@ -200,7 +221,7 @@ async function initSinkSelectorOutsideObs() {
       opt.textContent = dev.label || `Salida (${dev.deviceId.slice(0, 8)})`;
       els.sinkSelect.appendChild(opt);
     }
-    if (selectedSinkId) {
+    if (selectedSinkId && outputs.some((dev) => dev.deviceId === selectedSinkId)) {
       els.sinkSelect.value = selectedSinkId;
     }
   } catch {

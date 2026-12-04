@@ -37,51 +37,88 @@ export const ChatEventSchema = z.object({
 });
 export type ChatEvent = z.infer<typeof ChatEventSchema>;
 
+const TtsSettingsShape = {
+  enabled: z.boolean(),
+  engineMode: z.enum(['auto', 'edge', 'sapi']),
+  voice: z.string().trim().min(1),
+  rate: z.string().regex(/^[+-]\d+%$/),
+  pitch: z.string().regex(/^[+-]\d+Hz$/),
+  volume: z.number().min(0).max(1),
+  speakAuthor: z.boolean(),
+  superchatTemplate: z.string().trim().min(1).max(200),
+  memberTemplate: z.string().trim().min(1).max(200),
+  maxQueueSize: z.number().int().min(1).max(200),
+};
+
 export const TtsSettingsSchema = z.object({
-  enabled: z.boolean().default(true),
-  engineMode: z.enum(['auto', 'edge', 'sapi']).default('auto'),
-  voice: z.string().min(1).default('es-CO-GonzaloNeural'),
-  rate: z
-    .string()
-    .regex(/^[+-]\d+%$/)
-    .default('+0%'),
-  pitch: z
-    .string()
-    .regex(/^[+-]\d+Hz$/)
-    .default('+0Hz'),
-  volume: z.number().min(0).max(1).default(1),
-  speakAuthor: z.boolean().default(true),
-  superchatTemplate: z.string().min(1).max(200).default('{author} donó {amount}: {text}'),
-  memberTemplate: z.string().min(1).max(200).default('Nuevo miembro {author}: {text}'),
-  maxQueueSize: z.number().int().min(1).max(200).default(40),
+  enabled: TtsSettingsShape.enabled.default(true),
+  engineMode: TtsSettingsShape.engineMode.default('auto'),
+  voice: TtsSettingsShape.voice.default('es-CO-GonzaloNeural'),
+  rate: TtsSettingsShape.rate.default('+0%'),
+  pitch: TtsSettingsShape.pitch.default('+0Hz'),
+  volume: TtsSettingsShape.volume.default(1),
+  speakAuthor: TtsSettingsShape.speakAuthor.default(true),
+  superchatTemplate: TtsSettingsShape.superchatTemplate.default('{author} donó {amount}: {text}'),
+  memberTemplate: TtsSettingsShape.memberTemplate.default('Nuevo miembro {author}: {text}'),
+  maxQueueSize: TtsSettingsShape.maxQueueSize.default(40),
 });
 export type TtsSettings = z.infer<typeof TtsSettingsSchema>;
 
+const FilterSettingsShape = {
+  maxLength: z.number().int().min(20).max(500),
+  stripUrls: z.boolean(),
+  maxEmojiCount: z.number().int().min(0).max(50),
+  maxCapsRatio: z.number().min(0.1).max(1),
+  minCapsLength: z.number().int().min(4).max(100),
+  blockedUsers: z.array(z.string().min(1)),
+  blockedWords: z.array(z.string().min(1)),
+  cooldownMs: z.number().int().min(0).max(120_000),
+  ignoreBotCommands: z.boolean(),
+  readMembersOnly: z.boolean(),
+};
+
 export const FilterSettingsSchema = z.object({
-  maxLength: z.number().int().min(20).max(500).default(180),
-  stripUrls: z.boolean().default(true),
-  maxEmojiCount: z.number().int().min(0).max(50).default(6),
-  maxCapsRatio: z.number().min(0.1).max(1).default(0.75),
-  minCapsLength: z.number().int().min(4).max(100).default(8),
-  blockedUsers: z.array(z.string().min(1)).default(['Nightbot', 'StreamElements', 'Streamlabs']),
-  blockedWords: z.array(z.string().min(1)).default([]),
-  cooldownMs: z.number().int().min(0).max(120_000).default(4_000),
-  ignoreBotCommands: z.boolean().default(true),
-  readMembersOnly: z.boolean().default(false),
+  maxLength: FilterSettingsShape.maxLength.default(180),
+  stripUrls: FilterSettingsShape.stripUrls.default(true),
+  maxEmojiCount: FilterSettingsShape.maxEmojiCount.default(6),
+  maxCapsRatio: FilterSettingsShape.maxCapsRatio.default(0.75),
+  minCapsLength: FilterSettingsShape.minCapsLength.default(8),
+  blockedUsers: FilterSettingsShape.blockedUsers.default([
+    'Nightbot',
+    'StreamElements',
+    'Streamlabs',
+  ]),
+  blockedWords: FilterSettingsShape.blockedWords.default([]),
+  cooldownMs: FilterSettingsShape.cooldownMs.default(4_000),
+  ignoreBotCommands: FilterSettingsShape.ignoreBotCommands.default(true),
+  readMembersOnly: FilterSettingsShape.readMembersOnly.default(false),
 });
 export type FilterSettings = z.infer<typeof FilterSettingsSchema>;
 
+const ObsSettingsShape = {
+  enabled: z.boolean(),
+  url: z
+    .string()
+    .trim()
+    .min(1)
+    .regex(/^wss?:\/\/\S+$/i, 'OBS WebSocket URL must start with ws:// or wss://'),
+  password: z.string(),
+  playerInputName: z.string().trim().min(1),
+  signalInputName: z.string().trim().min(1),
+  streamAudioEnabled: z.boolean(),
+};
+
 export const ObsSettingsSchema = z.object({
-  enabled: z.boolean().default(true),
-  url: z.string().min(1).default('ws://127.0.0.1:4455'),
-  password: z.string().default(''),
-  playerInputName: z.string().min(1).default('YT Chat TTS Player'),
-  signalInputName: z.string().min(1).default('YT Chat TTS Signal'),
-  streamAudioEnabled: z.boolean().default(false),
+  enabled: ObsSettingsShape.enabled.default(true),
+  url: ObsSettingsShape.url.default('ws://127.0.0.1:4455'),
+  password: ObsSettingsShape.password.default(''),
+  playerInputName: ObsSettingsShape.playerInputName.default('YT Chat TTS Player'),
+  signalInputName: ObsSettingsShape.signalInputName.default('YT Chat TTS Signal'),
+  streamAudioEnabled: ObsSettingsShape.streamAudioEnabled.default(false),
 });
 export type ObsSettings = z.infer<typeof ObsSettingsSchema>;
 
-export const ObsSettingsPatchSchema = ObsSettingsSchema.partial().extend({
+export const ObsSettingsPatchSchema = z.object(ObsSettingsShape).partial().extend({
   clearPassword: z.boolean().optional(),
 });
 export type ObsSettingsPatch = z.infer<typeof ObsSettingsPatchSchema>;
@@ -113,8 +150,8 @@ export type AppConfig = z.infer<typeof AppConfigSchema>;
 export const ConfigPatchSchema = z.object({
   target: z.string().optional(),
   sourceMode: SourceModeSchema.optional(),
-  tts: TtsSettingsSchema.partial().optional(),
-  filters: FilterSettingsSchema.partial().optional(),
+  tts: z.object(TtsSettingsShape).partial().optional(),
+  filters: z.object(FilterSettingsShape).partial().optional(),
   obs: ObsSettingsPatchSchema.optional(),
 });
 export type ConfigPatch = z.infer<typeof ConfigPatchSchema>;
@@ -209,7 +246,7 @@ export const WsClientMessageSchema = z.discriminatedUnion('type', [
   }),
   z.object({
     type: z.literal('mute_user'),
-    authorName: z.string().min(1).max(120),
+    authorName: z.string().trim().min(1).max(120),
     authorId: z.string().max(120).optional(),
   }),
 ]);
@@ -296,10 +333,18 @@ export function parseCliArgs(argv: string[], env: NodeJS.ProcessEnv = process.en
       if (nextVal === undefined || nextVal.startsWith('--')) {
         throw new Error('Flag --host requires a value');
       }
-      host = nextVal;
+      const trimmedHost = nextVal.trim();
+      if (!trimmedHost) {
+        throw new Error('Flag --host requires a non-empty value');
+      }
+      host = trimmedHost;
       i += 1;
     } else if (arg.startsWith('--host=')) {
-      host = arg.slice('--host='.length);
+      const trimmedHost = arg.slice('--host='.length).trim();
+      if (!trimmedHost) {
+        throw new Error('Flag --host requires a non-empty value');
+      }
+      host = trimmedHost;
     } else if (arg === '--target') {
       const nextVal = argv[i + 1];
       if (nextVal === undefined || nextVal.startsWith('--')) {
@@ -350,6 +395,22 @@ function parseTtsRate(raw: unknown): string | undefined {
   return str;
 }
 
+function parseObsUrl(raw: unknown): string | undefined {
+  if (raw === undefined || raw === null) {
+    return undefined;
+  }
+  const str = String(raw).trim();
+  if (str === '') {
+    return undefined;
+  }
+  if (!/^wss?:\/\/\S+$/i.test(str)) {
+    console.warn(
+      `Invalid OBS_WS_URL "${str}". Expected ws:// or wss:// URL. Falling back to default.`,
+    );
+    return undefined;
+  }
+  return str;
+}
 function parseTtsPitch(raw: unknown): string | undefined {
   if (raw === undefined || raw === null) {
     return undefined;
@@ -389,7 +450,7 @@ export function resolveEnvDefaults(env: NodeJS.ProcessEnv = process.env): Resolv
   const pitch = parseTtsPitch(env.TTS_PITCH);
   const volume = parseTtsVolume(env.TTS_VOLUME);
 
-  const obsUrl = cleanEnvString(env.OBS_WS_URL);
+  const obsUrl = parseObsUrl(env.OBS_WS_URL);
   const obsPassword = cleanEnvString(env.OBS_WS_PASSWORD) ?? '';
   const obsPlayerInput = cleanEnvString(env.OBS_PLAYER_INPUT_NAME);
   const obsSignalInput = cleanEnvString(env.OBS_SIGNAL_INPUT_NAME);

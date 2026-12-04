@@ -122,7 +122,6 @@ export class EdgeTtsProvider implements TtsProvider {
         err.name = 'TimeoutError';
         rejectCancel?.(err);
       }, this.timeoutMs);
-      timeoutId.unref?.();
     }
 
     const chunks: Buffer[] = [];

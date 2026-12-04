@@ -69,6 +69,10 @@ export class RuntimeController {
   private startPromise: Promise<unknown> | null = null;
   private stopPromise: Promise<void> | null = null;
   private configMutexChain: Promise<unknown> = Promise.resolve();
+  private obsTransitionChain: Promise<unknown> = Promise.resolve();
+  private sourceTransitionChain: Promise<unknown> = Promise.resolve();
+  private obsDesiredEpoch = 0;
+  private sourceDesiredEpoch = 0;
 
   constructor(deps: RuntimeControllerDeps) {
     this.configStore = deps.configStore;
@@ -129,12 +133,32 @@ export class RuntimeController {
   async start(): Promise<void> {
     this.stopped = false;
     this.stopPromise = null;
-    this.startPromise = this.runWithConfigMutex(async () => {
-      if (this.stopped) {
-        return;
-      }
-      await Promise.allSettled([this.startObsBridge(), this.startChatSource()]);
-    });
+    const { obs, target, sourceMode, obsEpoch, sourceEpoch } = await this.runWithConfigMutex(
+      async () => ({
+        obs: this.config.obs,
+        target: this.config.target,
+        sourceMode: this.config.sourceMode,
+        obsEpoch: ++this.obsDesiredEpoch,
+        sourceEpoch: ++this.sourceDesiredEpoch,
+      }),
+    );
+    if (this.stopped) {
+      return;
+    }
+    this.startPromise = Promise.allSettled([
+      this.runWithObsMutex(async () => {
+        if (this.stopped || obsEpoch !== this.obsDesiredEpoch) {
+          return;
+        }
+        await this.startObsBridge(obs);
+      }),
+      this.runWithSourceMutex(async () => {
+        if (this.stopped || sourceEpoch !== this.sourceDesiredEpoch) {
+          return;
+        }
+        await this.startChatSource(target, sourceMode);
+      }),
+    ]);
     await this.startPromise;
   }
 
@@ -148,6 +172,8 @@ export class RuntimeController {
 
   private async performStop(): Promise<void> {
     this.stopped = true;
+    this.obsDesiredEpoch += 1;
+    this.sourceDesiredEpoch += 1;
     this.playbackEpoch += 1;
     if (this.synthesizingAbort) {
       this.synthesizingAbort.abort();
@@ -163,7 +189,11 @@ export class RuntimeController {
     if (this.startPromise) {
       await this.startPromise.catch(() => undefined);
     }
-    await this.configMutexChain.catch(() => undefined);
+    await Promise.allSettled([
+      this.configMutexChain,
+      this.obsTransitionChain,
+      this.sourceTransitionChain,
+    ]);
 
     await Promise.allSettled([
       this.chatSource.stop(),
@@ -174,12 +204,72 @@ export class RuntimeController {
   }
 
   async updateConfig(patch: ConfigPatch): Promise<PublicAppConfig> {
-    return this.runWithConfigMutex(async () => this.applyConfigPatchUnlocked(patch));
+    const plan = await this.runWithConfigMutex(async () => this.applyConfigPatchUnlocked(patch));
+
+    const sideEffects: Array<Promise<unknown>> = [];
+
+    if (plan.obsChanged) {
+      const obsEpoch = plan.obsEpoch;
+      await this.obsBridge.stop().catch(() => undefined);
+      sideEffects.push(
+        this.runWithObsMutex(async () => {
+          if (this.stopped || obsEpoch !== this.obsDesiredEpoch) {
+            return;
+          }
+          await this.startObsBridge(this.config.obs);
+        }),
+      );
+    } else if (plan.streamAudioChanged) {
+      const nextStreamAudio = plan.nextStreamAudio;
+      sideEffects.push(
+        this.runWithObsMutex(async () => {
+          if (this.stopped) {
+            return;
+          }
+          await this.obsBridge.setStreamAudioEnabled(nextStreamAudio);
+        }),
+      );
+    }
+
+    if (plan.sourceChanged) {
+      const sourceEpoch = plan.sourceEpoch;
+      await this.chatSource.stop().catch(() => undefined);
+      sideEffects.push(
+        this.runWithSourceMutex(async () => {
+          if (this.stopped || sourceEpoch !== this.sourceDesiredEpoch) {
+            return;
+          }
+          await this.startChatSource(this.config.target, this.config.sourceMode);
+        }),
+      );
+    }
+
+    if (sideEffects.length > 0) {
+      await Promise.allSettled(sideEffects);
+    }
+
+    return plan.publicConfig;
   }
 
-  private async applyConfigPatchUnlocked(patch: ConfigPatch): Promise<PublicAppConfig> {
+  private applyConfigPatchUnlocked(patch: ConfigPatch): {
+    publicConfig: PublicAppConfig;
+    obsChanged: boolean;
+    streamAudioChanged: boolean;
+    sourceChanged: boolean;
+    nextStreamAudio: boolean;
+    obsEpoch: number;
+    sourceEpoch: number;
+  } {
     if (this.stopped) {
-      return redactAppConfig(this.config);
+      return {
+        publicConfig: redactAppConfig(this.config),
+        obsChanged: false,
+        streamAudioChanged: false,
+        sourceChanged: false,
+        nextStreamAudio: this.config.obs.streamAudioEnabled,
+        obsEpoch: this.obsDesiredEpoch,
+        sourceEpoch: this.sourceDesiredEpoch,
+      };
     }
     const prev = this.config;
     const next = this.configStore.updateConfig(patch);
@@ -193,16 +283,12 @@ export class RuntimeController {
       prev.obs.playerInputName !== next.obs.playerInputName ||
       prev.obs.signalInputName !== next.obs.signalInputName;
 
-    if (obsChanged) {
-      await this.startObsBridge();
-    } else if (prev.obs.streamAudioEnabled !== next.obs.streamAudioEnabled) {
-      await this.obsBridge.setStreamAudioEnabled(next.obs.streamAudioEnabled);
-    }
-
+    const streamAudioChanged =
+      !obsChanged && prev.obs.streamAudioEnabled !== next.obs.streamAudioEnabled;
     const sourceChanged = prev.target !== next.target || prev.sourceMode !== next.sourceMode;
-    if (sourceChanged) {
-      await this.startChatSource();
-    }
+
+    const obsEpoch = obsChanged ? ++this.obsDesiredEpoch : this.obsDesiredEpoch;
+    const sourceEpoch = sourceChanged ? ++this.sourceDesiredEpoch : this.sourceDesiredEpoch;
 
     if (!next.tts.enabled) {
       if (this.synthesizingItem) {
@@ -225,7 +311,15 @@ export class RuntimeController {
     }
 
     this.broadcast({ type: 'snapshot', payload: this.getSnapshot() });
-    return redactAppConfig(next);
+    return {
+      publicConfig: redactAppConfig(next),
+      obsChanged,
+      streamAudioChanged,
+      sourceChanged,
+      nextStreamAudio: next.obs.streamAudioEnabled,
+      obsEpoch,
+      sourceEpoch,
+    };
   }
 
   private requeueInterruptedItem(item: QueuedSpeechItem): void {
@@ -308,6 +402,24 @@ export class RuntimeController {
     return next;
   }
 
+  private runWithObsMutex<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.obsTransitionChain.then(fn, fn);
+    this.obsTransitionChain = next.then(
+      () => {},
+      () => {},
+    );
+    return next;
+  }
+
+  private runWithSourceMutex<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.sourceTransitionChain.then(fn, fn);
+    this.sourceTransitionChain = next.then(
+      () => {},
+      () => {},
+    );
+    return next;
+  }
+
   private async handleMuteUser(authorName: string, authorId?: string): Promise<void> {
     const trimmedName = authorName.trim();
     if (!trimmedName) {
@@ -345,12 +457,12 @@ export class RuntimeController {
     };
 
     if (this.currentSpeech && matchesUser(this.currentSpeech.item.event)) {
-      this.skipCurrent(this.currentSpeech.item.id);
+      this.skipCurrent(this.currentSpeech.item.id, {
+        status: 'filtered',
+        reason: 'blocked_user',
+      });
     } else if (this.synthesizingItem && matchesUser(this.synthesizingItem.event)) {
-      const mutedEvent = this.synthesizingItem.event;
-      this.skipCurrent(this.synthesizingItem.id);
-      this.recordAndBroadcastMessage({
-        event: mutedEvent,
+      this.skipCurrent(this.synthesizingItem.id, {
         status: 'filtered',
         reason: 'blocked_user',
       });
@@ -365,13 +477,16 @@ export class RuntimeController {
       );
       if (!alreadyBlocked) {
         const updatedBlocked = [...this.config.filters.blockedUsers, trimmedName];
-        await this.applyConfigPatchUnlocked({ filters: { blockedUsers: updatedBlocked } });
+        this.applyConfigPatchUnlocked({ filters: { blockedUsers: updatedBlocked } });
       }
     });
   }
 
-  private async startChatSource(): Promise<void> {
-    await this.chatSource.start(this.config.target, this.config.sourceMode, {
+  private async startChatSource(
+    target = this.config.target,
+    sourceMode = this.config.sourceMode,
+  ): Promise<void> {
+    await this.chatSource.start(target, sourceMode, {
       onEvent: (event) => {
         void this.onIncomingEvent(event);
       },
@@ -392,8 +507,8 @@ export class RuntimeController {
     });
   }
 
-  private async startObsBridge(): Promise<void> {
-    await this.obsBridge.start(this.config.obs, {
+  private async startObsBridge(obsSettings = this.config.obs): Promise<void> {
+    await this.obsBridge.start(obsSettings, {
       onConnectionChange: (connected, streamAudio) => {
         if (!this.stopped && connected && this.config.obs.streamAudioEnabled !== streamAudio) {
           void this.runWithConfigMutex(async () => {
@@ -434,12 +549,22 @@ export class RuntimeController {
   }
 
   private async setStreamAudio(enabled: boolean): Promise<void> {
-    return this.runWithConfigMutex(async () => {
+    const canProceed = await this.runWithConfigMutex(async () => {
+      if (this.stopped) {
+        return false;
+      }
+      this.config = this.configStore.updateConfig({ obs: { streamAudioEnabled: enabled } });
+      return true;
+    });
+    if (!canProceed || this.stopped) {
+      return;
+    }
+
+    await this.runWithObsMutex(async () => {
       if (this.stopped) {
         return;
       }
-      this.config = this.configStore.updateConfig({ obs: { streamAudioEnabled: enabled } });
-      await this.obsBridge.setStreamAudioEnabled(enabled);
+      const applied = await this.obsBridge.setStreamAudioEnabled(enabled);
       this.broadcast({
         type: 'obs_status',
         payload: {
@@ -447,15 +572,17 @@ export class RuntimeController {
           streamAudio: this.obsBridge.isStreamAudioEnabled(),
         },
       });
-      this.broadcast({
-        type: 'toast',
-        payload: {
-          level: 'info',
-          message: enabled
-            ? 'Audio de TTS habilitado también en el directo (OBS Monitor & Output)'
-            : 'Audio de TTS privado solo en audífonos (OBS Monitor Only)',
-        },
-      });
+      if (applied || !this.obsBridge.isConnected()) {
+        this.broadcast({
+          type: 'toast',
+          payload: {
+            level: 'info',
+            message: enabled
+              ? 'Audio de TTS habilitado también en el directo (OBS Monitor & Output)'
+              : 'Audio de TTS privado solo en audífonos (OBS Monitor Only)',
+          },
+        });
+      }
     });
   }
 
@@ -535,16 +662,27 @@ export class RuntimeController {
     }
   }
 
-  private skipCurrent(itemId?: string): void {
+  private skipCurrent(
+    itemId?: string,
+    overrideRecord?: { status: 'dropped' | 'filtered'; reason: string },
+  ): void {
+    const recordStatus = overrideRecord?.status ?? 'dropped';
+    const recordReason = overrideRecord?.reason ?? 'skipped';
+
     if (this.currentSpeech) {
       if (itemId && this.currentSpeech.item.id !== itemId) {
         return;
       }
-      const skippedId = this.currentSpeech.item.id;
+      const skippedSpeech = this.currentSpeech;
       this.clearWatchdog();
       this.currentSpeech = null;
       this.ttsManager.setPinnedAudio(null);
-      this.broadcast({ type: 'stop_audio', payload: { itemId: skippedId } });
+      this.recordAndBroadcastMessage({
+        event: skippedSpeech.item.event,
+        status: recordStatus,
+        reason: recordReason,
+      });
+      this.broadcast({ type: 'stop_audio', payload: { itemId: skippedSpeech.item.id } });
       void this.advancePlayback();
       return;
     }
@@ -560,8 +698,8 @@ export class RuntimeController {
       this.synthesizingItem = null;
       this.recordAndBroadcastMessage({
         event: skipped.event,
-        status: 'dropped',
-        reason: 'skipped',
+        status: recordStatus,
+        reason: recordReason,
       });
       this.broadcast({
         type: 'queue_update',

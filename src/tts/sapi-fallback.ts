@@ -61,6 +61,11 @@ function Resolve-Voice($voice) {
     if ($v) { return $v.VoiceInfo.Name }
     $v = $installed | Where-Object { $_.VoiceInfo.Culture.Name -eq $voice } | Select-Object -First 1
     if ($v) { return $v.VoiceInfo.Name }
+    if ($voice -match '^([a-zA-Z]{2,3}[-_][a-zA-Z]{2,4})(?:[-_]|$)') {
+        $loc = $matches[1].Replace('_', '-')
+        $v = $installed | Where-Object { $_.VoiceInfo.Culture.Name -ieq $loc } | Select-Object -First 1
+        if ($v) { return $v.VoiceInfo.Name }
+    }
     $prefix = ($voice -split '[-_]')[0]
     if (-not [string]::IsNullOrWhiteSpace($prefix)) {
         $v = $installed | Where-Object {
@@ -104,11 +109,11 @@ while ($true) {
         try {
             $synth.SetOutputToWaveFile($outPath)
             $synth.Speak($text)
-            $resp = @{ id = $id; ok = $true }
-            [Console]::Out.WriteLine(($resp | ConvertTo-Json -Compress))
         } finally {
             $synth.SetOutputToNull()
         }
+        $resp = @{ id = $id; ok = $true }
+        [Console]::Out.WriteLine(($resp | ConvertTo-Json -Compress))
     } catch {
         $err = $_.Exception.Message
         $resp = @{ id = $id; ok = $false; error = $err }
@@ -321,7 +326,6 @@ export class SapiFallbackProvider implements TtsProvider {
               timeoutErr.name = 'TimeoutError';
               reject(timeoutErr);
             }, this.timeoutMs);
-            timeoutTimer.unref?.();
           }
 
           this.pendingRequests.set(reqId, {
@@ -345,10 +349,16 @@ export class SapiFallbackProvider implements TtsProvider {
             }) + '\n';
 
           try {
-            worker.child.stdin?.write(jsonl, 'utf8', (err) => {
+            const stdin = worker.child.stdin;
+            if (!stdin || stdin.destroyed || !stdin.writable) {
+              throw new Error('Worker PowerShell stdin no disponible');
+            }
+            stdin.write(jsonl, 'utf8', (err) => {
               if (err) {
                 cleanup();
-                this.discardWorker();
+                if (this.worker === worker) {
+                  this.discardWorker();
+                }
                 reject(err);
               }
             });
@@ -430,17 +440,26 @@ export class SapiFallbackProvider implements TtsProvider {
 
     child.on('error', (err) => {
       state.dead = true;
-      this.handleWorkerFailure(err);
+      if (this.worker === state) {
+        this.worker = null;
+        this.handleWorkerFailure(err);
+      }
     });
 
     child.on('exit', (code, signal) => {
       state.dead = true;
-      this.handleWorkerFailure(
-        new Error(`Worker PowerShell finalizó (código: ${code}, señal: ${signal})`),
-      );
+      if (this.worker === state) {
+        this.worker = null;
+        this.handleWorkerFailure(
+          new Error(`Worker PowerShell finalizó (código: ${code}, señal: ${signal})`),
+        );
+      }
     });
 
     rl.on('line', (line) => {
+      if (state.dead || this.worker !== state) {
+        return;
+      }
       const trimmed = line.trim();
       if (!trimmed.startsWith('{')) {
         return;

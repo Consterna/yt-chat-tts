@@ -161,6 +161,19 @@ describe('Server + Runtime + OBS integration', () => {
       const snap = h.runtime.getSnapshot();
       expect(snap.currentSpeech?.item.spokenText).toContain('<img src=x onerror=alert(1)>');
 
+      const voicesRes = await h.app.inject({ method: 'GET', url: '/api/voices' });
+      expect(voicesRes.statusCode).toBe(200);
+      const voicesJson = voicesRes.json() as {
+        voices: Array<{ ShortName: string; Locale: string }>;
+      };
+      expect(voicesJson.voices.length).toBeGreaterThan(0);
+      expect(voicesJson.voices.some((v) => v.ShortName === 'es-CO-GonzaloNeural')).toBe(true);
+      const firstEs = voicesJson.voices.findIndex((v) => v.Locale.startsWith('es-'));
+      const firstEn = voicesJson.voices.findIndex((v) => v.Locale.startsWith('en-'));
+      if (firstEs !== -1 && firstEn !== -1) {
+        expect(firstEs).toBeLessThan(firstEn);
+      }
+
       const audioUrl = snap.currentSpeech!.audioUrl;
       const audioRes = await h.app.inject({ method: 'GET', url: audioUrl });
       expect(audioRes.statusCode).toBe(200);
@@ -266,6 +279,20 @@ describe('Server + Runtime + OBS integration', () => {
         payload: {},
       });
       expect(invalidRes.statusCode).toBe(400);
+
+      const whitespaceMuteRes = await h.app.inject({
+        method: 'POST',
+        url: '/api/control/mute_user',
+        payload: { authorName: '   ' },
+      });
+      expect(whitespaceMuteRes.statusCode).toBe(400);
+
+      const invalidObsUrlRes = await h.app.inject({
+        method: 'PATCH',
+        url: '/api/config',
+        payload: { obs: { url: 'http://127.0.0.1:4455' } },
+      });
+      expect(invalidObsUrlRes.statusCode).toBe(400);
 
       h.emitChat('spam message from troll', 'c-troll-1', 'TrollUser', 'UC_troll');
       const muteRes = await h.app.inject({

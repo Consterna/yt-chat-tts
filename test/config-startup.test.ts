@@ -4,6 +4,7 @@ import { ConfigStore } from '../src/shared/db.js';
 import {
   AppConfigSchema,
   cleanEnvString,
+  ConfigPatchSchema,
   parseCliArgs,
   parsePort,
   redactAppConfig,
@@ -86,6 +87,8 @@ describe('Port and CLI argument parsing', () => {
     expect(() => parseCliArgs(['--port='])).toThrow('requires a valid port number');
     expect(() => parseCliArgs(['--port', '0'])).toThrow('must be between 1 and 65535');
     expect(() => parseCliArgs(['--host'])).toThrow('Flag --host requires a value');
+    expect(() => parseCliArgs(['--host', '   '])).toThrow('Flag --host requires a non-empty value');
+    expect(() => parseCliArgs(['--host='])).toThrow('Flag --host requires a non-empty value');
     expect(() => parseCliArgs(['--target'])).toThrow('Flag --target requires a value');
   });
 });
@@ -245,6 +248,62 @@ describe('ConfigStore password retention and explicit deletion', () => {
 
     store.close();
   });
+
+  it('preserves omitted tts, filters, and obs fields across partial ConfigPatch updates', () => {
+    const parsedPatch = ConfigPatchSchema.parse({ tts: { speakAuthor: false } });
+    expect(parsedPatch.tts).toEqual({ speakAuthor: false });
+    expect(Object.keys(parsedPatch.tts ?? {})).toEqual(['speakAuthor']);
+
+    const store = new ConfigStore({
+      dbPath: ':memory:',
+      envDefaults: {
+        tts: {
+          volume: 0.4,
+          voice: 'es-MX-JorgeNeural',
+          rate: '+15%',
+          maxQueueSize: 12,
+        },
+        filters: {
+          blockedWords: ['palabrota'],
+          cooldownMs: 9_000,
+          readMembersOnly: true,
+        },
+        obs: {
+          enabled: false,
+          url: 'ws://192.168.1.50:4455',
+          playerInputName: 'CustomPlayer',
+          signalInputName: 'CustomSignal',
+          streamAudioEnabled: true,
+        },
+      },
+    });
+
+    store.updateConfig({ filters: { blockedUsers: ['Spammer'] } });
+    store.updateConfig({ tts: { speakAuthor: false } });
+    const afterObsPatch = store.updateConfig({ obs: { streamAudioEnabled: false } });
+
+    expect(afterObsPatch.tts.volume).toBe(0.4);
+    expect(afterObsPatch.tts.voice).toBe('es-MX-JorgeNeural');
+    expect(afterObsPatch.tts.rate).toBe('+15%');
+    expect(afterObsPatch.tts.maxQueueSize).toBe(12);
+    expect(afterObsPatch.tts.speakAuthor).toBe(false);
+
+    expect(afterObsPatch.filters.blockedUsers).toEqual(['Spammer']);
+    expect(afterObsPatch.filters.blockedWords).toEqual(['palabrota']);
+    expect(afterObsPatch.filters.cooldownMs).toBe(9_000);
+    expect(afterObsPatch.filters.readMembersOnly).toBe(true);
+
+    expect(afterObsPatch.obs.enabled).toBe(false);
+    expect(afterObsPatch.obs.url).toBe('ws://192.168.1.50:4455');
+    expect(afterObsPatch.obs.playerInputName).toBe('CustomPlayer');
+    expect(afterObsPatch.obs.signalInputName).toBe('CustomSignal');
+    expect(afterObsPatch.obs.streamAudioEnabled).toBe(false);
+
+    expect(() => ConfigPatchSchema.parse({ tts: { voice: '   ' } })).toThrow();
+    expect(() => ConfigPatchSchema.parse({ obs: { playerInputName: '   ' } })).toThrow();
+
+    store.close();
+  });
 });
 
 describe('redactAppConfig and security sanitization', () => {
@@ -309,10 +368,29 @@ describe('WebSocket message schemas', () => {
     });
     expect(invalidEmptyName.success).toBe(false);
 
+    const invalidWhitespaceName = WsClientMessageSchema.safeParse({
+      type: 'mute_user',
+      authorName: '   ',
+    });
+    expect(invalidWhitespaceName.success).toBe(false);
+
     const invalidMissingName = WsClientMessageSchema.safeParse({
       type: 'mute_user',
     });
     expect(invalidMissingName.success).toBe(false);
+  });
+
+  it('validates OBS_WS_URL in env defaults and rejects non-ws URLs in schema', () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const invalidEnv = resolveEnvDefaults({ OBS_WS_URL: 'http://127.0.0.1:4455' });
+    expect(invalidEnv.obs.url).toBeUndefined();
+    expect(warnSpy).toHaveBeenCalled();
+
+    const validEnv = resolveEnvDefaults({ OBS_WS_URL: '  wss://obs.local:4455  ' });
+    expect(validEnv.obs.url).toBe('wss://obs.local:4455');
+
+    expect(() => AppConfigSchema.parse({ obs: { url: 'not-a-ws-url' } })).toThrow();
+    warnSpy.mockRestore();
   });
 });
 

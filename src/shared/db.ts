@@ -9,6 +9,19 @@ import {
   type DeepPartial,
 } from './schemas.js';
 
+function omitUndefined<T extends Record<string, unknown>>(obj: T | undefined): Partial<T> {
+  if (!obj) {
+    return {};
+  }
+  const clean: Partial<T> = {};
+  for (const [key, value] of Object.entries(obj)) {
+    if (value !== undefined) {
+      clean[key as keyof T] = value as T[keyof T];
+    }
+  }
+  return clean;
+}
+
 const CONFIG_KEY = 'app_config';
 
 export interface ConfigStoreOptions {
@@ -71,7 +84,7 @@ export class ConfigStore {
       }
       nextObs = {
         ...current.obs,
-        ...restObs,
+        ...omitUndefined(restObs),
         password: nextPassword,
       };
     }
@@ -79,8 +92,8 @@ export class ConfigStore {
     const merged = AppConfigSchema.parse({
       target: validatedPatch.target ?? current.target,
       sourceMode: validatedPatch.sourceMode ?? current.sourceMode,
-      tts: { ...current.tts, ...validatedPatch.tts },
-      filters: { ...current.filters, ...validatedPatch.filters },
+      tts: { ...current.tts, ...omitUndefined(validatedPatch.tts) },
+      filters: { ...current.filters, ...omitUndefined(validatedPatch.filters) },
       obs: nextObs,
     });
     this.writeRawConfig(merged);
