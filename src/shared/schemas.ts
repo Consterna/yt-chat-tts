@@ -33,6 +33,8 @@ export const ChatEventSchema = z.object({
   amountDisplay: z.string().optional(),
   amountMicros: z.number().nonnegative().optional(),
   currency: z.string().optional(),
+  memberMonths: z.number().int().positive().optional(),
+  isMilestone: z.boolean().optional(),
   publishedAt: z.string(),
 });
 export type ChatEvent = z.infer<typeof ChatEventSchema>;
@@ -47,6 +49,7 @@ const TtsSettingsShape = {
   speakAuthor: z.boolean(),
   superchatTemplate: z.string().trim().min(1).max(200),
   memberTemplate: z.string().trim().min(1).max(200),
+  giftMembershipTemplate: z.string().trim().min(1).max(200),
   maxQueueSize: z.number().int().min(1).max(200),
 };
 
@@ -60,6 +63,7 @@ export const TtsSettingsSchema = z.object({
   speakAuthor: TtsSettingsShape.speakAuthor.default(true),
   superchatTemplate: TtsSettingsShape.superchatTemplate.default('{author} donó {amount}: {text}'),
   memberTemplate: TtsSettingsShape.memberTemplate.default('Nuevo miembro {author}: {text}'),
+  giftMembershipTemplate: TtsSettingsShape.giftMembershipTemplate.default('{author}: {text}'),
   maxQueueSize: TtsSettingsShape.maxQueueSize.default(40),
 });
 export type TtsSettings = z.infer<typeof TtsSettingsSchema>;
@@ -74,6 +78,7 @@ const FilterSettingsShape = {
   blockedWords: z.array(z.string().trim().min(1)),
   cooldownMs: z.number().int().min(0).max(120_000),
   ignoreBotCommands: z.boolean(),
+  ignoreOwner: z.boolean(),
   readMembersOnly: z.boolean(),
 };
 
@@ -91,6 +96,7 @@ export const FilterSettingsSchema = z.object({
   blockedWords: FilterSettingsShape.blockedWords.default([]),
   cooldownMs: FilterSettingsShape.cooldownMs.default(4_000),
   ignoreBotCommands: FilterSettingsShape.ignoreBotCommands.default(true),
+  ignoreOwner: FilterSettingsShape.ignoreOwner.default(false),
   readMembersOnly: FilterSettingsShape.readMembersOnly.default(false),
 });
 export type FilterSettings = z.infer<typeof FilterSettingsSchema>;
@@ -473,6 +479,7 @@ export function resolveEnvDefaults(env: NodeJS.ProcessEnv = process.env): Resolv
     speakAuthor: true,
     superchatTemplate: '{author} donó {amount}: {text}',
     memberTemplate: 'Nuevo miembro {author}: {text}',
+    giftMembershipTemplate: '{author}: {text}',
     maxQueueSize: 40,
   };
 

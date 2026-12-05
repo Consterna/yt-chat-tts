@@ -18,6 +18,7 @@ import {
   extractYouTubeTarget,
   FatalSourceError,
   isFatalSourceError,
+  type ChatModerationEvent,
   type ChatSource,
   type SourceCallbacks,
 } from '../src/sources/types.js';
@@ -642,6 +643,290 @@ describe('GrpcOfficialSource', () => {
 
     await source.stop();
   });
+
+  it('reopens StreamList internally on normal EOF with same client, liveChatId, and nextPageToken without triggering onError', async () => {
+    const requests: GrpcStreamListRequest[] = [];
+    const streams: FakeGrpcStream[] = [];
+    let fetchCalls = 0;
+    let clientCreates = 0;
+    let clientCloses = 0;
+
+    const source = new GrpcOfficialSource({
+      apiKey: 'key',
+      eofContinueDelayMs: 5,
+      fetchFn: async () => {
+        fetchCalls += 1;
+        return new Response(
+          JSON.stringify({
+            items: [{ liveStreamingDetails: { activeLiveChatId: 'Cg_LIVE_CHAT_EOF_TEST_00001' } }],
+          }),
+          { status: 200 },
+        );
+      },
+      clientFactory: async () => {
+        clientCreates += 1;
+        return {
+          StreamList(req) {
+            requests.push(req);
+            const s = new FakeGrpcStream();
+            streams.push(s);
+            return s;
+          },
+          close() {
+            clientCloses += 1;
+          },
+        };
+      },
+    });
+
+    const events: ChatEvent[] = [];
+    const errors: Error[] = [];
+    const statuses: SourceStatus[] = [];
+
+    await source.start('dQw4w9WgXcQ', {
+      onEvent: (e) => events.push(e),
+      onStatus: (s) => statuses.push(s),
+      onError: (e) => errors.push(e),
+    });
+
+    const now = new Date().toISOString();
+    streams[0]!.emit('data', {
+      next_page_token: 'TOKEN_AFTER_EOF_1',
+      items: [
+        {
+          id: 'eof-msg-1',
+          snippet: { type: 'TEXT_MESSAGE_EVENT', published_at: now, display_message: 'Primero' },
+        },
+      ],
+    });
+    // Normal server EOF
+    streams[0]!.emit('end');
+
+    await expect.poll(() => streams.length).toBe(2);
+    expect(requests[1]?.live_chat_id).toBe('Cg_LIVE_CHAT_EOF_TEST_00001');
+    expect(requests[1]?.page_token).toBe('TOKEN_AFTER_EOF_1');
+    expect(fetchCalls).toBe(1);
+    expect(clientCreates).toBe(1);
+    expect(clientCloses).toBe(0);
+    expect(errors).toHaveLength(0);
+    expect(source.getQuotaUnitsUsed()).toBe(11);
+
+    streams[1]!.emit('data', {
+      next_page_token: 'TOKEN_AFTER_EOF_2',
+      items: [
+        {
+          id: 'eof-msg-2',
+          snippet: { type: 'TEXT_MESSAGE_EVENT', published_at: now, display_message: 'Segundo' },
+        },
+      ],
+    });
+    expect(events.map((e) => e.id)).toEqual(['eof-msg-1', 'eof-msg-2']);
+    expect(statuses.at(-1)?.quotaUnitsUsed).toBe(11);
+
+    await source.stop();
+  });
+
+  it('handles CHAT_ENDED_EVENT, TOMBSTONE, USER_BANNED_EVENT, MEMBER_MILESTONE_CHAT_EVENT, and guards empty-EOF spin loops', async () => {
+    const streams: FakeGrpcStream[] = [];
+    const source = new GrpcOfficialSource({
+      apiKey: 'key',
+      eofContinueDelayMs: 5,
+      maxConsecutiveEmptyEofs: 2,
+      clientFactory: async () => ({
+        StreamList() {
+          const s = new FakeGrpcStream();
+          streams.push(s);
+          return s;
+        },
+        close() {},
+      }),
+    });
+
+    const events: ChatEvent[] = [];
+    const moderations: ChatModerationEvent[] = [];
+    const statuses: SourceStatus[] = [];
+    const errors: Error[] = [];
+
+    await source.start('Cg0KC01PVkSUVklERU8xMjM0NTY3ODkw', {
+      onEvent: (e) => events.push(e),
+      onModeration: (m) => moderations.push(m),
+      onStatus: (s) => statuses.push(s),
+      onError: (e) => errors.push(e),
+    });
+
+    const now = new Date().toISOString();
+    streams[0]!.emit('data', {
+      items: [
+        {
+          id: 'ms-1',
+          snippet: {
+            type: 'MEMBER_MILESTONE_CHAT_EVENT',
+            published_at: now,
+            member_milestone_chat_details: { member_month: 12, user_comment: 'Un año!' },
+          },
+          author_details: { channel_id: 'UC_m1', display_name: '@LoyalFan' },
+        },
+        {
+          id: 'deleted-msg-1',
+          snippet: { type: 'TOMBSTONE', published_at: now },
+        },
+        {
+          id: 'ban-ev-1',
+          snippet: {
+            type: 'USER_BANNED_EVENT',
+            published_at: now,
+            user_banned_details: {
+              banned_user_details: { channel_id: 'UC_banned', display_name: '@BadTroll' },
+            },
+          },
+        },
+      ],
+    });
+
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      id: 'ms-1',
+      kind: 'membership',
+      isMilestone: true,
+      memberMonths: 12,
+      text: 'Un año!',
+    });
+    expect(moderations).toEqual([
+      { kind: 'delete_message', messageId: 'deleted-msg-1' },
+      { kind: 'delete_author', authorId: 'UC_banned', authorName: '@BadTroll' },
+    ]);
+
+    // CHAT_ENDED_EVENT disconnects cleanly and ignores trailing stream end without error or reopen
+    streams[0]!.emit('data', {
+      items: [{ id: 'end-1', snippet: { type: 'CHAT_ENDED_EVENT', published_at: now } }],
+    });
+    streams[0]!.emit('end');
+    await new Promise((r) => setTimeout(r, 25));
+    expect(statuses.at(-1)?.state).toBe('disconnected');
+    expect(errors).toHaveLength(0);
+    expect(streams).toHaveLength(1);
+
+    // Guard against tight spin loop on consecutive empty EOFs
+    const emptyStreams: FakeGrpcStream[] = [];
+    const spinErrors: Error[] = [];
+    const spinSource = new GrpcOfficialSource({
+      apiKey: 'key',
+      eofContinueDelayMs: 5,
+      maxConsecutiveEmptyEofs: 2,
+      clientFactory: async () => ({
+        StreamList() {
+          const s = new FakeGrpcStream();
+          emptyStreams.push(s);
+          return s;
+        },
+        close() {},
+      }),
+    });
+    await spinSource.start('Cg0KC01PVkSUVklERU8xMjM0NTY3ODkw', {
+      onEvent: () => {},
+      onStatus: () => {},
+      onError: (e) => spinErrors.push(e),
+    });
+    // First empty EOF retries after backoff; wait for 2nd stream and close it empty too -> triggers error
+    emptyStreams[0]!.emit('end');
+    await expect.poll(() => emptyStreams.length, { timeout: 1_500 }).toBe(2);
+    emptyStreams[1]!.emit('end');
+    expect(spinErrors).toHaveLength(1);
+    expect(spinErrors[0]!.message).toMatch(/sin datos/i);
+    await spinSource.stop();
+  });
+
+  it('ignores auto-generated display_message on comment-less SuperChat/SuperSticker/Milestone, filters backlog after initial empty EOF, and reports continuation quota immediately', async () => {
+    const streams: FakeGrpcStream[] = [];
+    const statuses: SourceStatus[] = [];
+    const events: ChatEvent[] = [];
+
+    const source = new GrpcOfficialSource({
+      apiKey: 'key',
+      backlogGraceMs: 5_000,
+      eofContinueDelayMs: 5,
+      clientFactory: async () => ({
+        StreamList() {
+          const s = new FakeGrpcStream();
+          streams.push(s);
+          return s;
+        },
+        close() {},
+      }),
+    });
+
+    await source.start('Cg0KC01PVkSUVklERU8xMjM0NTY3ODkw', {
+      onEvent: (e) => events.push(e),
+      onStatus: (s) => statuses.push(s),
+    });
+
+    // Empty EOF on first stream before any data -> continuation must report +5 quota immediately AND still filter backlog
+    streams[0]!.emit('end');
+    await expect.poll(() => streams.length, { timeout: 1_500 }).toBe(2);
+    expect(statuses.at(-1)).toMatchObject({ state: 'connected', quotaUnitsUsed: 10 });
+
+    const oldDate = new Date(Date.now() - 60_000).toISOString();
+    const freshDate = new Date().toISOString();
+    streams[1]!.emit('data', {
+      items: [
+        {
+          id: 'stale-after-empty-eof',
+          snippet: {
+            type: 'TEXT_MESSAGE_EVENT',
+            published_at: oldDate,
+            display_message: 'Viejo que debe filtrarse',
+          },
+        },
+        {
+          id: 'sc-no-comment-display',
+          snippet: {
+            type: 'SUPER_CHAT_EVENT',
+            published_at: freshDate,
+            display_message: '$5.00 from @Ana',
+            super_chat_details: {
+              amount_display_string: '$5.00',
+              amount_micros: '5000000',
+              currency: 'USD',
+              user_comment: '',
+            },
+          },
+          author_details: { display_name: '@Ana' },
+        },
+        {
+          id: 'ss-no-alt-display',
+          snippet: {
+            type: 'SUPER_STICKER_EVENT',
+            published_at: freshDate,
+            display_message: '$2.00 from @Luis',
+            super_sticker_details: {
+              amount_display_string: '$2.00',
+              amount_micros: '2000000',
+              currency: 'USD',
+              super_sticker_metadata: { alt_text: '' },
+            },
+          },
+          author_details: { display_name: '@Luis' },
+        },
+        {
+          id: 'ms-no-comment-display',
+          snippet: {
+            type: 'MEMBER_MILESTONE_CHAT_EVENT',
+            published_at: freshDate,
+            display_message: 'Member for 12 months',
+            member_milestone_chat_details: { member_month: 12, user_comment: '' },
+          },
+          author_details: { display_name: '@Loyal' },
+        },
+      ],
+    });
+
+    expect(events.map((e) => [e.id, e.text])).toEqual([
+      ['sc-no-comment-display', 'Super Chat'],
+      ['ss-no-alt-display', 'Super Sticker'],
+      ['ms-no-comment-display', '12 meses como miembro'],
+    ]);
+    await source.stop();
+  });
 });
 
 describe('InnerTubeSource', () => {
@@ -805,6 +1090,219 @@ describe('InnerTubeSource', () => {
 
     await source.stop();
     await expect(startPromise).resolves.toBeUndefined();
+  });
+
+  it('switches Top chat to LIVE_CHAT guarding duplicate start events, rejects VOD replays, enforces first-poll timeout, and emits moderation actions', async () => {
+    // 1) Reject VOD replay (chat.is_replay === true) and non-live video (basic_info.is_live === false)
+    const makeReplaySource = (infoObj: Record<string, unknown>) =>
+      new InnerTubeSource({
+        youtubeiLoader: async () =>
+          ({
+            Innertube: {
+              create: async () => ({
+                getInfo: async () => infoObj,
+              }),
+            },
+            YTNodes: {},
+          }) as any,
+      });
+
+    await expect(
+      makeReplaySource({
+        basic_info: { is_live: false, is_upcoming: false },
+        getLiveChat: () => new EventEmitter(),
+      }).start('dQw4w9WgXcQ', { onEvent: () => {}, onStatus: () => {} }),
+    ).rejects.toThrow(FatalSourceError);
+
+    await expect(
+      makeReplaySource({
+        basic_info: { is_live: true },
+        livechat: { is_replay: true },
+        getLiveChat: () =>
+          Object.assign(new EventEmitter(), { is_replay: true, start() {}, stop() {} }),
+      }).start('dQw4w9WgXcQ', { onEvent: () => {}, onStatus: () => {} }),
+    ).rejects.toThrow(FatalSourceError);
+
+    // 2) Apply LIVE_CHAT filter once, guard duplicate 'start', and map all 4 moderation actions + milestone
+    const chatEmitter = new EventEmitter();
+    const appliedFilters: string[] = [];
+
+    class FakeMarkDeleted {
+      target_item_id: string;
+      constructor(id: string) {
+        this.target_item_id = id;
+      }
+      is(t: unknown) {
+        return t === FakeMarkDeleted;
+      }
+    }
+    class FakeRemoveItem {
+      target_item_id: string;
+      constructor(id: string) {
+        this.target_item_id = id;
+      }
+      is(t: unknown) {
+        return t === FakeRemoveItem;
+      }
+    }
+    class FakeMarkAuthorDeleted {
+      external_channel_id: string;
+      constructor(id: string) {
+        this.external_channel_id = id;
+      }
+      is(t: unknown) {
+        return t === FakeMarkAuthorDeleted;
+      }
+    }
+    class FakeRemoveAuthor {
+      external_channel_id: string;
+      constructor(id: string) {
+        this.external_channel_id = id;
+      }
+      is(t: unknown) {
+        return t === FakeRemoveAuthor;
+      }
+    }
+    class FakeMembershipItem {
+      id = 'mem-ms-1';
+      header_primary_text = { text: 'Miembro desde hace 6 meses' };
+      header_subtext = { text: 'Nivel Oro' };
+      message = { text: 'Gracias por los directos' };
+      author = { id: 'UC_mem', name: '@Veterano' };
+      timestamp = Date.now();
+      is(t: unknown) {
+        return t === FakeMembershipItem;
+      }
+    }
+    class FakeAddAction {
+      item: unknown;
+      constructor(item: unknown) {
+        this.item = item;
+      }
+      is(t: unknown) {
+        return t === FakeAddAction;
+      }
+    }
+
+    const fakeChat = Object.assign(chatEmitter, {
+      is_replay: false,
+      initial_info: {
+        header: {
+          view_selector: {
+            sub_menu_items: [
+              { selected: true, continuation: 'TOP_CONT' },
+              { selected: false, continuation: 'LIVE_CONT' },
+            ],
+          },
+        },
+      },
+      applyFilter(filter: string) {
+        appliedFilters.push(filter);
+      },
+      start() {
+        // Simulate initial Top Chat start + second start after LIVE_CHAT filter switch
+        chatEmitter.emit('start', fakeChat.initial_info);
+        chatEmitter.emit('start', fakeChat.initial_info);
+      },
+      stop() {},
+    });
+
+    const liveSource = new InnerTubeSource({
+      youtubeiLoader: async () =>
+        ({
+          Innertube: {
+            create: async () => ({
+              getInfo: async () => ({
+                basic_info: { is_live: true },
+                getLiveChat: () => fakeChat,
+              }),
+            }),
+          },
+          YTNodes: {
+            AddChatItemAction: FakeAddAction,
+            LiveChatTextMessage: class {},
+            LiveChatPaidMessage: class {},
+            LiveChatPaidSticker: class {},
+            LiveChatMembershipItem: FakeMembershipItem,
+            LiveChatSponsorshipsGiftPurchaseAnnouncement: class {},
+            MarkChatItemAsDeletedAction: FakeMarkDeleted,
+            RemoveChatItemAction: FakeRemoveItem,
+            MarkChatItemsByAuthorAsDeletedAction: FakeMarkAuthorDeleted,
+            RemoveChatItemByAuthorAction: FakeRemoveAuthor,
+          },
+        }) as any,
+    });
+
+    const statuses: SourceStatus[] = [];
+    const events: ChatEvent[] = [];
+    const moderations: ChatModerationEvent[] = [];
+
+    await liveSource.start('dQw4w9WgXcQ', {
+      onEvent: (e) => events.push(e),
+      onStatus: (s) => statuses.push(s),
+      onModeration: (m) => moderations.push(m),
+    });
+
+    expect(appliedFilters).toEqual(['LIVE_CHAT']);
+    expect(statuses.filter((s) => s.state === 'connected')).toHaveLength(1);
+
+    chatEmitter.emit('chat-update', new FakeMarkDeleted('msg-del-1'));
+    chatEmitter.emit('chat-update', new FakeRemoveItem('msg-del-2'));
+    chatEmitter.emit('chat-update', new FakeMarkAuthorDeleted('UC_bad_1'));
+    chatEmitter.emit('chat-update', new FakeRemoveAuthor('UC_bad_2'));
+    chatEmitter.emit('chat-update', new FakeAddAction(new FakeMembershipItem()));
+
+    expect(moderations).toEqual([
+      { kind: 'delete_message', messageId: 'msg-del-1' },
+      { kind: 'delete_message', messageId: 'msg-del-2' },
+      { kind: 'delete_author', authorId: 'UC_bad_1' },
+      { kind: 'delete_author', authorId: 'UC_bad_2' },
+    ]);
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      id: 'mem-ms-1',
+      kind: 'membership',
+      isMilestone: true,
+      text: 'Miembro desde hace 6 meses: Gracias por los directos',
+    });
+    await liveSource.stop();
+
+    // 3) First-poll timeout fires onError and stops hung chat if 'start' never arrives
+    let hungStopped = false;
+    const hungEmitter = new EventEmitter();
+    const hungSource = new InnerTubeSource({
+      firstPollTimeoutMs: 35,
+      youtubeiLoader: async () =>
+        ({
+          Innertube: {
+            create: async () => ({
+              getInfo: async () => ({
+                basic_info: { is_live: true },
+                getLiveChat: () =>
+                  Object.assign(hungEmitter, {
+                    is_replay: false,
+                    start() {},
+                    stop() {
+                      hungStopped = true;
+                    },
+                  }),
+              }),
+            }),
+          },
+          YTNodes: {},
+        }) as any,
+    });
+
+    const timeoutErrors: Error[] = [];
+    await hungSource.start('dQw4w9WgXcQ', {
+      onEvent: () => {},
+      onStatus: () => {},
+      onError: (e) => timeoutErrors.push(e),
+    });
+    await expect.poll(() => timeoutErrors.length, { timeout: 500 }).toBe(1);
+    expect(timeoutErrors[0]!.message).toMatch(/respuesta inicial/i);
+    expect(hungStopped).toBe(true);
+    await hungSource.stop();
   });
 });
 
@@ -1458,6 +1956,197 @@ describe('HybridChatSource', () => {
     });
     expect(receivedMock).toEqual(['mock-msg-1', 'mock-msg-1']);
     await mockHybrid.stop();
+    await hybrid.stop();
+  });
+
+  it('probes InnerTube in background without killing healthy gRPC when InnerTube stays down, backs off, preserves cumulative quota, and forwards moderation', async () => {
+    vi.useFakeTimers();
+    let innertubeStarts = 0;
+    let innertubeShouldFail = true;
+    let grpcStarts = 0;
+    let grpcStops = 0;
+    let grpcCb: SourceCallbacks | null = null;
+    const moderations: ChatModerationEvent[] = [];
+
+    const hybrid = new HybridChatSource({
+      apiKey: 'test-key',
+      baseBackoffMs: 10,
+      maxInnertubeFailures: 1,
+      innertubeCooldownMs: 2_000,
+      maxInnertubeCooldownMs: 16_000,
+      innertubeFactory: () => ({
+        name: 'innertube',
+        async start(t, cb) {
+          innertubeStarts += 1;
+          if (innertubeShouldFail) {
+            cb.onError?.(new Error('InnerTube still 429'));
+          } else {
+            cb.onStatus({
+              state: 'connected',
+              activeProvider: 'innertube',
+              target: t,
+              resolvedVideoId: t,
+              message: 'InnerTube back online',
+              reconnectAttempts: 0,
+              quotaUnitsUsed: 0,
+            });
+          }
+        },
+        async stop() {},
+      }),
+      grpcFactory: () => ({
+        name: 'grpc',
+        async start(t, cb) {
+          grpcStarts += 1;
+          grpcCb = cb;
+          cb.onStatus({
+            state: 'connected',
+            activeProvider: 'grpc',
+            target: t,
+            resolvedVideoId: t,
+            message: 'gRPC conectado',
+            reconnectAttempts: 0,
+            quotaUnitsUsed: 6,
+          });
+        },
+        async stop() {
+          grpcStops += 1;
+        },
+      }),
+    });
+
+    const received: ChatEvent[] = [];
+    await hybrid.start('dQw4w9WgXcQ', 'auto', {
+      onEvent: (e) => received.push(e),
+      onStatus: () => {},
+      onModeration: (m) => moderations.push(m),
+    });
+
+    await vi.advanceTimersByTimeAsync(100);
+    expect(grpcStarts).toBe(1);
+    expect(hybrid.getStatus().quotaUnitsUsed).toBe(6);
+
+    // Simulate gRPC EOF continuation adding +5 quota -> cumulative becomes 11
+    grpcCb!.onStatus({
+      state: 'connected',
+      activeProvider: 'grpc',
+      target: 'dQw4w9WgXcQ',
+      resolvedVideoId: 'dQw4w9WgXcQ',
+      message: 'gRPC EOF continued',
+      reconnectAttempts: 0,
+      quotaUnitsUsed: 11,
+    });
+    expect(hybrid.getStatus().quotaUnitsUsed).toBe(11);
+
+    // Moderation forwarded & deleted message ID added to seenIds
+    grpcCb!.onModeration?.({ kind: 'delete_message', messageId: 'deleted-before-failover' });
+    expect(moderations).toEqual([{ kind: 'delete_message', messageId: 'deleted-before-failover' }]);
+
+    // First cooldown (2_000ms): shadow probe runs, InnerTube fails -> gRPC MUST NOT be stopped or restarted!
+    await vi.advanceTimersByTimeAsync(2_100);
+    expect(innertubeStarts).toBe(2);
+    expect(grpcStarts).toBe(1);
+    expect(grpcStops).toBe(0);
+    expect(hybrid.getStatus().activeProvider).toBe('grpc');
+    expect(hybrid.getStatus().state).toBe('connected');
+    expect(hybrid.getStatus().quotaUnitsUsed).toBe(11);
+
+    // Backoff doubled to 4_000ms: advancing 2_500ms must NOT probe yet
+    await vi.advanceTimersByTimeAsync(2_500);
+    expect(innertubeStarts).toBe(2);
+
+    // Now InnerTube recovers; advancing another 2_000ms triggers probe #2 which connects and swaps cleanly
+    innertubeShouldFail = false;
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(innertubeStarts).toBe(3);
+    expect(grpcStops).toBe(1);
+    expect(hybrid.getStatus().activeProvider).toBe('innertube');
+    expect(hybrid.getStatus().state).toBe('connected');
+    // Cumulative quota must NEVER be wiped back to 0 when returning to InnerTube!
+    expect(hybrid.getStatus().quotaUnitsUsed).toBe(11);
+
+    vi.useRealTimers();
+    await hybrid.stop();
+  });
+
+  it('prevents an in-flight background InnerTube probe from promoting after gRPC ends naturally (disconnected)', async () => {
+    vi.useFakeTimers();
+    let grpcCb: SourceCallbacks | null = null;
+    let probeCb: SourceCallbacks | null = null;
+    let innertubeAttempt = 0;
+
+    const hybrid = new HybridChatSource({
+      apiKey: 'test-key',
+      baseBackoffMs: 10,
+      maxInnertubeFailures: 1,
+      innertubeCooldownMs: 1_000,
+      innertubeFactory: () => ({
+        name: 'innertube',
+        async start(_t, cb) {
+          innertubeAttempt += 1;
+          if (innertubeAttempt === 1) {
+            cb.onError?.(new Error('Initial 429'));
+          } else {
+            probeCb = cb;
+          }
+        },
+        async stop() {},
+      }),
+      grpcFactory: () => ({
+        name: 'grpc',
+        async start(t, cb) {
+          grpcCb = cb;
+          cb.onStatus({
+            state: 'connected',
+            activeProvider: 'grpc',
+            target: t,
+            resolvedVideoId: t,
+            message: 'gRPC conectado',
+            reconnectAttempts: 0,
+            quotaUnitsUsed: 5,
+          });
+        },
+        async stop() {},
+      }),
+    });
+
+    await hybrid.start('dQw4w9WgXcQ', 'auto', {
+      onEvent: () => {},
+      onStatus: () => {},
+    });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(hybrid.getStatus().activeProvider).toBe('grpc');
+
+    // Trigger shadow probe (leaves probeCb pending in flight)
+    await vi.advanceTimersByTimeAsync(1_050);
+    expect(probeCb).not.toBeNull();
+
+    // Stream ends naturally on gRPC (CHAT_ENDED_EVENT / offline_at -> disconnected)
+    grpcCb!.onStatus({
+      state: 'disconnected',
+      activeProvider: 'grpc',
+      target: 'dQw4w9WgXcQ',
+      resolvedVideoId: 'dQw4w9WgXcQ',
+      message: 'Chat en vivo finalizado por la transmisión (CHAT_ENDED_EVENT)',
+      reconnectAttempts: 0,
+      quotaUnitsUsed: 5,
+    });
+    expect(hybrid.getStatus().state).toBe('disconnected');
+
+    // Stale probe fires 'connected' late -> MUST be ignored and NEVER resurrect the ended stream
+    probeCb!.onStatus({
+      state: 'connected',
+      activeProvider: 'innertube',
+      target: 'dQw4w9WgXcQ',
+      resolvedVideoId: 'dQw4w9WgXcQ',
+      message: 'Stale probe connected',
+      reconnectAttempts: 0,
+      quotaUnitsUsed: 0,
+    });
+    expect(hybrid.getStatus().state).toBe('disconnected');
+    expect(hybrid.getStatus().activeProvider).toBe('grpc');
+
+    vi.useRealTimers();
     await hybrid.stop();
   });
 });

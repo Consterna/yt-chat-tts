@@ -16,9 +16,14 @@ import {
   type WsClientMessage,
   type WsServerMessage,
 } from '../shared/schemas.js';
-import { formatSpokenText, MessageFilterPipeline } from '../pipeline/filters.js';
+import {
+  formatSpokenText,
+  MessageFilterPipeline,
+  normalizeUserHandle,
+} from '../pipeline/filters.js';
 import { TtsPriorityQueue } from '../pipeline/tts-queue.js';
 import type { HybridChatSource } from '../sources/hybrid-source.js';
+import type { ChatModerationEvent } from '../sources/types.js';
 import type { ObsBridge, ObsHotkeyAction } from '../obs/obs-bridge.js';
 import type { TtsManager } from '../tts/tts-manager.js';
 
@@ -441,12 +446,14 @@ export class RuntimeController {
 
   private async handleMuteUser(authorName: string, authorId?: string): Promise<void> {
     const trimmedName = authorName.trim();
-    if (!trimmedName) {
+    const trimmedId = authorId?.trim() ?? '';
+    if (!trimmedName && !trimmedId) {
       return;
     }
-    const normTarget = trimmedName.toLowerCase();
+    const normTarget = normalizeUserHandle(trimmedName);
+    const normTargetId = trimmedId.toLowerCase();
 
-    const removed = this.queue.removeByUser(trimmedName, authorId);
+    const removed = this.queue.removeByUser(trimmedName, trimmedId || undefined);
     for (const item of removed) {
       const existing = this.recentMessages.toArray().findLast((e) => e.event.id === item.event.id);
       if (existing) {
@@ -462,14 +469,10 @@ export class RuntimeController {
     });
 
     const matchesUser = (event: ChatEvent): boolean => {
-      if (normTarget && event.authorName.trim().toLowerCase() === normTarget) {
+      if (normTarget && normalizeUserHandle(event.authorName) === normTarget) {
         return true;
       }
-      if (
-        authorId &&
-        event.authorId &&
-        event.authorId.trim().toLowerCase() === authorId.trim().toLowerCase()
-      ) {
+      if (normTargetId && event.authorId && event.authorId.trim().toLowerCase() === normTargetId) {
         return true;
       }
       return false;
@@ -491,14 +494,31 @@ export class RuntimeController {
       if (this.stopped) {
         return;
       }
-      const alreadyBlocked = this.config.filters.blockedUsers.some(
-        (u) => u.trim().toLowerCase() === normTarget,
-      );
-      if (!alreadyBlocked) {
-        const updatedBlocked = [...this.config.filters.blockedUsers, trimmedName];
-        this.applyConfigPatchUnlocked({ filters: { blockedUsers: updatedBlocked } });
+      const nextBlocked = [...this.config.filters.blockedUsers];
+      let changed = false;
+
+      if (trimmedName) {
+        const hasName = nextBlocked.some((u) => normalizeUserHandle(u) === normTarget);
+        if (!hasName) {
+          nextBlocked.push(trimmedName);
+          changed = true;
+        }
       }
-      const lateRemoved = this.queue.removeByUser(trimmedName, authorId);
+
+      if (trimmedId) {
+        const hasId = nextBlocked.some(
+          (u) => u.trim().toLowerCase() === normTargetId || normalizeUserHandle(u) === normTargetId,
+        );
+        if (!hasId) {
+          nextBlocked.push(trimmedId);
+          changed = true;
+        }
+      }
+
+      if (changed) {
+        this.applyConfigPatchUnlocked({ filters: { blockedUsers: nextBlocked } });
+      }
+      const lateRemoved = this.queue.removeByUser(trimmedName, trimmedId || undefined);
       if (lateRemoved.length > 0) {
         for (const item of lateRemoved) {
           this.recordAndBroadcastMessage({
@@ -515,6 +535,91 @@ export class RuntimeController {
     });
   }
 
+  private handleModeration(moderation: ChatModerationEvent): void {
+    if (this.stopped) {
+      return;
+    }
+
+    if (moderation.kind === 'delete_message') {
+      const targetId = moderation.messageId.trim();
+      if (!targetId) {
+        return;
+      }
+      const removed = this.queue.removeByMessageId(targetId);
+      for (const item of removed) {
+        this.recordAndBroadcastMessage({
+          event: item.event,
+          status: 'filtered',
+          reason: 'moderator_deleted',
+        });
+      }
+      if (removed.length > 0) {
+        this.broadcast({
+          type: 'queue_update',
+          payload: { queue: this.queue.toArray(), isPaused: this.isPaused },
+        });
+      }
+
+      if (this.currentSpeech && this.currentSpeech.item.event.id === targetId) {
+        this.skipCurrent(this.currentSpeech.item.id, {
+          status: 'filtered',
+          reason: 'moderator_deleted',
+        });
+      } else if (this.synthesizingItem && this.synthesizingItem.event.id === targetId) {
+        this.skipCurrent(this.synthesizingItem.id, {
+          status: 'filtered',
+          reason: 'moderator_deleted',
+        });
+      }
+      return;
+    }
+
+    const authorId = moderation.authorId.trim();
+    const authorName = moderation.authorName?.trim() ?? '';
+    if (!authorId && !authorName) {
+      return;
+    }
+
+    const normId = authorId.toLowerCase();
+    const normName = normalizeUserHandle(authorName);
+    const removed = this.queue.removeByUser(authorName, authorId || undefined);
+    for (const item of removed) {
+      this.recordAndBroadcastMessage({
+        event: item.event,
+        status: 'filtered',
+        reason: 'moderator_deleted',
+      });
+    }
+    if (removed.length > 0) {
+      this.broadcast({
+        type: 'queue_update',
+        payload: { queue: this.queue.toArray(), isPaused: this.isPaused },
+      });
+    }
+
+    const matchesAuthor = (event: ChatEvent): boolean => {
+      if (normId && event.authorId && event.authorId.trim().toLowerCase() === normId) {
+        return true;
+      }
+      if (normName && normalizeUserHandle(event.authorName) === normName) {
+        return true;
+      }
+      return false;
+    };
+
+    if (this.currentSpeech && matchesAuthor(this.currentSpeech.item.event)) {
+      this.skipCurrent(this.currentSpeech.item.id, {
+        status: 'filtered',
+        reason: 'moderator_deleted',
+      });
+    } else if (this.synthesizingItem && matchesAuthor(this.synthesizingItem.event)) {
+      this.skipCurrent(this.synthesizingItem.id, {
+        status: 'filtered',
+        reason: 'moderator_deleted',
+      });
+    }
+  }
+
   private async startChatSource(
     target = this.config.target,
     sourceMode = this.config.sourceMode,
@@ -522,6 +627,9 @@ export class RuntimeController {
     await this.chatSource.start(target, sourceMode, {
       onEvent: (event) => {
         void this.onIncomingEvent(event);
+      },
+      onModeration: (moderation) => {
+        this.handleModeration(moderation);
       },
       onDuplicate: () => {
         this.stats.deduplicated += 1;
@@ -647,6 +755,10 @@ export class RuntimeController {
 
   private async enqueueEventDirect(event: ChatEvent, sanitizedText: string): Promise<void> {
     const spokenText = formatSpokenText(event, sanitizedText, this.config.tts);
+    if (!spokenText.trim()) {
+      this.recordAndBroadcastMessage({ event, status: 'filtered', reason: 'empty_after_sanitize' });
+      return;
+    }
     const item: QueuedSpeechItem = {
       id: `${event.id}-${crypto.randomBytes(3).toString('hex')}`,
       event,

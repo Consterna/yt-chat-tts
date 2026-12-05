@@ -454,4 +454,178 @@ describe('Server + Runtime + OBS integration', () => {
       await h.runtime.stop();
     }
   });
+
+  it('blocks CSRF and CSWSH via Origin, Sec-Fetch-Site, and Content-Type validation on /ws, /api/control/*, and /api/config', async () => {
+    const h = await createHarness();
+    const address = await h.app.listen({ port: 0, host: '127.0.0.1' });
+    const port = Number(new URL(address).port);
+
+    const rawWsHandshake = (extraHeaders: string): Promise<string> =>
+      new Promise((resolve, reject) => {
+        const sock = net.createConnection({ port, host: '127.0.0.1' }, () => {
+          sock.write(
+            'GET /ws?role=player HTTP/1.1\r\n' +
+              `Host: 127.0.0.1:${port}\r\n` +
+              'Upgrade: websocket\r\n' +
+              'Connection: Upgrade\r\n' +
+              'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n' +
+              'Sec-WebSocket-Version: 13\r\n' +
+              extraHeaders +
+              '\r\n',
+          );
+        });
+        sock.once('data', (chunk) => {
+          const text = chunk.toString('utf8');
+          sock.destroy();
+          resolve(text);
+        });
+        sock.once('error', (err) => {
+          sock.destroy();
+          reject(err);
+        });
+      });
+
+    try {
+      // 1) CSWSH: reject cross-origin, null origin, wrong port, and cross-site Sec-Fetch-Site BEFORE upgrade
+      expect(await rawWsHandshake('Origin: https://evil.example\r\n')).toContain('403 Forbidden');
+      expect(await rawWsHandshake('Origin: null\r\n')).toContain('403 Forbidden');
+      expect(await rawWsHandshake('Origin: http://127.0.0.1:9999\r\n')).toContain('403 Forbidden');
+      expect(await rawWsHandshake('Sec-Fetch-Site: cross-site\r\n')).toContain('403 Forbidden');
+      expect(await rawWsHandshake('Sec-Fetch-Site: same-site\r\n')).toContain('403 Forbidden');
+      expect(h.runtime.getPlayerCount()).toBe(0);
+
+      // Same-origin WS upgrade is allowed
+      expect(
+        await rawWsHandshake(`Origin: http://127.0.0.1:${port}\r\nSec-Fetch-Site: same-origin\r\n`),
+      ).toContain('101 Switching Protocols');
+
+      // 2) CSRF on POST /api/control/* and PATCH /api/config
+      const crossOriginPost = await h.app.inject({
+        method: 'POST',
+        url: '/api/control/skip',
+        headers: {
+          host: `127.0.0.1:${port}`,
+          origin: 'https://evil.example',
+          'content-type': 'application/json',
+        },
+        payload: '{}',
+      });
+      expect(crossOriginPost.statusCode).toBe(403);
+
+      const crossSitePatch = await h.app.inject({
+        method: 'PATCH',
+        url: '/api/config',
+        headers: {
+          host: `127.0.0.1:${port}`,
+          'sec-fetch-site': 'cross-site',
+          'content-type': 'application/json',
+        },
+        payload: JSON.stringify({ tts: { volume: 0.2 } }),
+      });
+      expect(crossSitePatch.statusCode).toBe(403);
+
+      // 3) Require Content-Type: application/json on mutating endpoints
+      const textPlainPost = await h.app.inject({
+        method: 'POST',
+        url: '/api/control/skip',
+        headers: {
+          host: `127.0.0.1:${port}`,
+          origin: `http://127.0.0.1:${port}`,
+          'content-type': 'text/plain',
+        },
+        payload: '{}',
+      });
+      expect(textPlainPost.statusCode).toBe(415);
+
+      const browserPostWithoutCt = await h.app.inject({
+        method: 'POST',
+        url: '/api/control/toggle_stream_audio',
+        headers: {
+          host: `127.0.0.1:${port}`,
+          origin: `http://127.0.0.1:${port}`,
+          'sec-fetch-site': 'same-origin',
+        },
+      });
+      expect(browserPostWithoutCt.statusCode).toBe(415);
+
+      const patchWithoutCt = await h.app.inject({
+        method: 'PATCH',
+        url: '/api/config',
+        headers: {
+          host: `127.0.0.1:${port}`,
+          origin: `http://127.0.0.1:${port}`,
+        },
+      });
+      expect(patchWithoutCt.statusCode).toBe(415);
+
+      // Valid same-origin JSON requests succeed
+      const okPatch = await h.app.inject({
+        method: 'PATCH',
+        url: '/api/config',
+        headers: {
+          host: `127.0.0.1:${port}`,
+          origin: `http://127.0.0.1:${port}`,
+          'sec-fetch-site': 'same-origin',
+          'content-type': 'application/json; charset=utf-8',
+        },
+        payload: JSON.stringify({ filters: { ignoreOwner: true } }),
+      });
+      expect(okPatch.statusCode).toBe(200);
+      expect(okPatch.json().filters.ignoreOwner).toBe(true);
+
+      // 4) Strict header edge cases: empty Origin/Sec-Fetch-Site, non-canonical Origin (userinfo/path), Sec-Fetch-Dest, bad Content-Length
+      expect(await rawWsHandshake('Origin: \r\n')).toContain('403 Forbidden');
+      expect(await rawWsHandshake('Sec-Fetch-Site: \r\n')).toContain('403 Forbidden');
+      expect(await rawWsHandshake(`Origin: http://user:pass@127.0.0.1:${port}/evil\r\n`)).toContain(
+        '403 Forbidden',
+      );
+
+      const nonCanonicalOriginPost = await h.app.inject({
+        method: 'POST',
+        url: '/api/control/skip',
+        headers: {
+          host: `127.0.0.1:${port}`,
+          origin: `http://127.0.0.1:${port}/evil`,
+          'content-type': 'application/json',
+        },
+        payload: '{}',
+      });
+      expect(nonCanonicalOriginPost.statusCode).toBe(403);
+
+      const emptyOriginPost = await h.app.inject({
+        method: 'POST',
+        url: '/api/control/skip',
+        headers: {
+          host: `127.0.0.1:${port}`,
+          origin: '',
+          'content-type': 'application/json',
+        },
+        payload: '{}',
+      });
+      expect(emptyOriginPost.statusCode).toBe(403);
+
+      const fetchDestNoCt = await h.app.inject({
+        method: 'POST',
+        url: '/api/control/skip',
+        headers: {
+          host: `127.0.0.1:${port}`,
+          'sec-fetch-dest': 'empty',
+        },
+      });
+      expect(fetchDestNoCt.statusCode).toBe(415);
+
+      const badContentLengthNoCt = await h.app.inject({
+        method: 'POST',
+        url: '/api/control/skip',
+        headers: {
+          host: `127.0.0.1:${port}`,
+          'content-length': 'not-a-number',
+        },
+      });
+      expect(badContentLengthNoCt.statusCode).toBe(415);
+    } finally {
+      await h.app.close();
+      await h.runtime.stop();
+    }
+  });
 });

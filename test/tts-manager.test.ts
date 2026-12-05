@@ -1,10 +1,20 @@
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs/promises';
+import http from 'node:http';
 import readline from 'node:readline';
 import { PassThrough } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
 import { AudioLruCache } from '../src/tts/audio-cache.js';
-import { EdgeTtsProvider, type TtsProvider } from '../src/tts/edge-tts-provider.js';
+import {
+  EdgeTtsProvider,
+  formatEdgeVoiceName,
+  generateSecMsGecV2,
+  resetEdgeDrmStateForTesting,
+  SEC_MS_GEC_VERSION,
+  type EdgeWebSocketFactory,
+  type EdgeWebSocketLike,
+  type TtsProvider,
+} from '../src/tts/edge-tts-provider.js';
 import {
   ratePercentToSapiScale,
   SapiFallbackProvider,
@@ -150,6 +160,322 @@ describe('EdgeTtsProvider', () => {
 
     controller.abort();
     await expect(promise).rejects.toThrow(/abortada/);
+  });
+
+  it('generates valid Sec-MS-GEC v2 tokens and formats Edge voice names', () => {
+    resetEdgeDrmStateForTesting();
+    expect(SEC_MS_GEC_VERSION).toMatch(/^2-\d+\.\d+\.\d+\.\d+$/);
+
+    const t1 = generateSecMsGecV2(1_700_000_100);
+    const t2 = generateSecMsGecV2(1_700_000_250); // same 5-minute window
+    const t3 = generateSecMsGecV2(1_700_000_400); // next 5-minute window
+    expect(t1).toMatch(/^[0-9A-F]{16}-[0-9A-F]{64}$/);
+    expect(t1).toBe(t2);
+    expect(t3).not.toBe(t1);
+
+    expect(formatEdgeVoiceName('es-CO-GonzaloNeural')).toBe(
+      'Microsoft Server Speech Text to Speech Voice (es-CO, GonzaloNeural)',
+    );
+    expect(formatEdgeVoiceName('zh-CN-liaoning-XiaobeiNeural')).toBe(
+      'Microsoft Server Speech Text to Speech Voice (zh-CN-liaoning, XiaobeiNeural)',
+    );
+  });
+
+  it('synthesizes via native WebSocket with Sec-MS-GEC v2, escapes XML, and fails fast on handshake error', async () => {
+    resetEdgeDrmStateForTesting();
+
+    class FakeEdgeWebSocket implements EdgeWebSocketLike {
+      readyState = 0;
+      sent: string[] = [];
+      closed = false;
+      private listeners = new Map<string, Set<(...args: any[]) => void>>();
+
+      addEventListener(type: string, listener: (...args: any[]) => void): void {
+        let set = this.listeners.get(type);
+        if (!set) {
+          set = new Set();
+          this.listeners.set(type, set);
+        }
+        set.add(listener);
+      }
+
+      removeEventListener(type: string, listener: (...args: any[]) => void): void {
+        this.listeners.get(type)?.delete(listener);
+      }
+
+      emit(type: string, ev?: unknown): void {
+        for (const fn of [...(this.listeners.get(type) ?? [])]) {
+          fn(ev);
+        }
+      }
+
+      send(data: string): void {
+        this.sent.push(data);
+      }
+
+      close(): void {
+        this.closed = true;
+        this.readyState = 3;
+      }
+    }
+
+    function makeBinaryAudioFrame(payload: string): Buffer {
+      const hdr = Buffer.from('Path:audio\r\nContent-Type:audio/mpeg\r\n\r\n', 'utf8');
+      const lenBuf = Buffer.alloc(2);
+      lenBuf.writeUInt16BE(hdr.byteLength, 0);
+      return Buffer.concat([lenBuf, hdr, Buffer.from(payload, 'utf8')]);
+    }
+
+    // 1) Happy path via native WebSocket
+    let capturedUrl = '';
+    let capturedHeaders: Record<string, string> = {};
+    let createdSocket: FakeEdgeWebSocket | null = null;
+
+    const okFactory: EdgeWebSocketFactory = (url, headers) => {
+      capturedUrl = url;
+      capturedHeaders = headers;
+      const ws = new FakeEdgeWebSocket();
+      createdSocket = ws;
+      queueMicrotask(() => {
+        ws.readyState = 1;
+        ws.emit('open');
+        ws.emit('message', { data: makeBinaryAudioFrame('MP3_PART_1') });
+        ws.emit('message', { data: makeBinaryAudioFrame('MP3_PART_2') });
+        ws.emit('message', { data: 'Path:turn.end\r\n\r\n' });
+        // Trailing abrupt close after turn.end must be ignored
+        ws.emit('close', { code: 1006 });
+      });
+      return ws;
+    };
+
+    const okProvider = new EdgeTtsProvider({
+      timeoutMs: 8_000,
+      webSocketFactory: okFactory,
+    });
+    const res = await okProvider.synthesize({
+      text: 'Hola <script> & "chat"',
+      voice: 'es-CO-GonzaloNeural',
+      rate: '+10%',
+      pitch: '-2Hz',
+    });
+
+    expect(capturedUrl).toContain(`Sec-MS-GEC-Version=${SEC_MS_GEC_VERSION}`);
+    expect(capturedUrl).toMatch(/Sec-MS-GEC=[0-9A-F]{16}-[0-9A-F]{64}/);
+    expect(capturedHeaders.Cookie).toMatch(/^muid=[0-9A-F]{32};$/);
+    expect(createdSocket!.sent).toHaveLength(2);
+    expect(createdSocket!.sent[1]).toContain('Hola &lt;script&gt; &amp; &quot;chat&quot;');
+    expect(res.buffer.toString('utf8')).toBe('MP3_PART_1MP3_PART_2');
+    expect(res.mimeType).toBe('audio/mpeg');
+
+    // 2) Fast failure on pre-open handshake error (must NOT stall for timeoutMs: 8_000)
+    const fastFailStart = Date.now();
+    const failProvider = new EdgeTtsProvider({
+      timeoutMs: 8_000,
+      webSocketFactory: () => {
+        const ws = new FakeEdgeWebSocket();
+        queueMicrotask(() => {
+          ws.emit('error', { message: 'Unexpected server response: 403' });
+        });
+        return ws;
+      },
+      fetchFn: async () =>
+        new Response(null, { status: 200, headers: { date: new Date().toUTCString() } }),
+    });
+
+    await expect(
+      failProvider.synthesize({
+        text: 'Fallo rápido',
+        voice: 'es-CO-GonzaloNeural',
+        rate: '+0%',
+        pitch: '+0Hz',
+      }),
+    ).rejects.toThrow(/handshake WebSocket/i);
+    expect(Date.now() - fastFailStart).toBeLessThan(1_000);
+
+    // 3) Clock skew recovery: 1x retry when server Date differs by > 60s
+    resetEdgeDrmStateForTesting();
+    let attempts = 0;
+    const skewedProvider = new EdgeTtsProvider({
+      timeoutMs: 8_000,
+      webSocketFactory: () => {
+        attempts += 1;
+        const ws = new FakeEdgeWebSocket();
+        queueMicrotask(() => {
+          if (attempts === 1) {
+            ws.emit('error', { message: '403 clock skew' });
+          } else {
+            ws.readyState = 1;
+            ws.emit('open');
+            ws.emit('message', { data: makeBinaryAudioFrame('SKEW_FIXED_MP3') });
+            ws.emit('message', { data: 'Path:turn.end\r\n\r\n' });
+          }
+        });
+        return ws;
+      },
+      fetchFn: async () =>
+        new Response(null, {
+          status: 200,
+          headers: { date: new Date(Date.now() + 600_000).toUTCString() },
+        }),
+    });
+
+    const recovered = await skewedProvider.synthesize({
+      text: 'Reloj desfasado',
+      voice: 'es-CO-GonzaloNeural',
+      rate: '+0%',
+      pitch: '+0Hz',
+    });
+    expect(attempts).toBe(2);
+    expect(recovered.buffer.toString('utf8')).toBe('SKEW_FIXED_MP3');
+    resetEdgeDrmStateForTesting();
+  });
+
+  it('formats BCP-47 script-subtag voices, throttles repeated clock-skew probes, awaits Blob frames on close, and fast-fails on real HTTP 403', async () => {
+    expect(formatEdgeVoiceName('iu-Latn-CA-SiqiniqNeural')).toBe(
+      'Microsoft Server Speech Text to Speech Voice (iu-Latn-CA, SiqiniqNeural)',
+    );
+    expect(formatEdgeVoiceName('zh-CN-liaoning-XiaobeiNeural')).toBe(
+      'Microsoft Server Speech Text to Speech Voice (zh-CN-liaoning, XiaobeiNeural)',
+    );
+
+    // 1) Repeated 403 handshake errors do NOT re-run HEAD clock-skew probe on every phrase
+    resetEdgeDrmStateForTesting();
+    let headProbeCalls = 0;
+    const repeated403Provider = new EdgeTtsProvider({
+      timeoutMs: 8_000,
+      webSocketFactory: () => {
+        const listeners = new Map<string, Set<(...args: any[]) => void>>();
+        let readyState = 0;
+        const ws: EdgeWebSocketLike = {
+          get readyState() {
+            return readyState;
+          },
+          send() {},
+          close() {
+            readyState = 3;
+          },
+          addEventListener(type: string, fn: (...args: any[]) => void) {
+            if (!listeners.has(type)) listeners.set(type, new Set());
+            listeners.get(type)!.add(fn);
+          },
+          removeEventListener(type: string, fn: (...args: any[]) => void) {
+            listeners.get(type)?.delete(fn);
+          },
+        };
+        queueMicrotask(() => {
+          for (const fn of listeners.get('error') ?? []) {
+            fn({ message: 'Unexpected server response: 403' });
+          }
+        });
+        return ws;
+      },
+      fetchFn: async () => {
+        headProbeCalls += 1;
+        return new Response(null, { status: 200, headers: { date: new Date().toUTCString() } });
+      },
+    });
+
+    await expect(
+      repeated403Provider.synthesize({
+        text: 'Uno',
+        voice: 'es-CO-GonzaloNeural',
+        rate: '+0%',
+        pitch: '+0Hz',
+      }),
+    ).rejects.toThrow(/handshake/i);
+    await expect(
+      repeated403Provider.synthesize({
+        text: 'Dos',
+        voice: 'es-CO-GonzaloNeural',
+        rate: '+0%',
+        pitch: '+0Hz',
+      }),
+    ).rejects.toThrow(/handshake/i);
+    expect(headProbeCalls).toBe(1);
+
+    // 2) Blob audio frames followed by clean close (code 1000) resolve cleanly after arrayBuffer() completes
+    const makeBlobAudioFrame = (payload: string) => {
+      const header = Buffer.from('Path:audio\r\nContent-Type:audio/mpeg\r\n', 'utf8');
+      const len = Buffer.alloc(2);
+      len.writeUInt16BE(header.byteLength, 0);
+      return new Blob([Buffer.concat([len, header, Buffer.from(payload, 'utf8')])]);
+    };
+
+    const blobProvider = new EdgeTtsProvider({
+      timeoutMs: 4_000,
+      webSocketFactory: () => {
+        const listeners = new Map<string, Set<(...args: any[]) => void>>();
+        const emit = (type: string, ev?: unknown) => {
+          for (const fn of [...(listeners.get(type) ?? [])]) fn(ev);
+        };
+        let readyState = 0;
+        const ws: EdgeWebSocketLike = {
+          get readyState() {
+            return readyState;
+          },
+          send() {},
+          close() {
+            readyState = 3;
+          },
+          addEventListener(type: string, fn: (...args: any[]) => void) {
+            if (!listeners.has(type)) listeners.set(type, new Set());
+            listeners.get(type)!.add(fn);
+          },
+          removeEventListener(type: string, fn: (...args: any[]) => void) {
+            listeners.get(type)?.delete(fn);
+          },
+        };
+        queueMicrotask(() => {
+          readyState = 1;
+          emit('open');
+          emit('message', { data: makeBlobAudioFrame('BLOB_AUDIO_OK') });
+          emit('close', { code: 1000, reason: '' });
+        });
+        return ws;
+      },
+    });
+    const blobRes = await blobProvider.synthesize({
+      text: 'Blob test',
+      voice: 'es-CO-GonzaloNeural',
+      rate: '+0%',
+      pitch: '+0Hz',
+    });
+    expect(blobRes.buffer.toString('utf8')).toBe('BLOB_AUDIO_OK');
+
+    // 3) Real Node WebSocket handshake against local HTTP 403 server rejects fast (< 1s, not 8s)
+    const server403 = http.createServer((_req, res) => {
+      res.writeHead(403, { Date: new Date().toUTCString() });
+      res.end('Forbidden');
+    });
+    await new Promise<void>((resolve) => server403.listen(0, '127.0.0.1', resolve));
+    const port403 = (server403.address() as { port: number }).port;
+    try {
+      const t0 = Date.now();
+      const realWs403 = new EdgeTtsProvider({
+        timeoutMs: 8_000,
+        webSocketFactory: (_url, headers) => {
+          const NodeWS = globalThis.WebSocket as unknown as new (
+            url: string,
+            opts: { headers: Record<string, string> },
+          ) => EdgeWebSocketLike;
+          return new NodeWS(`ws://127.0.0.1:${port403}/edge/v1`, { headers });
+        },
+        fetchFn: async () =>
+          new Response(null, { status: 200, headers: { date: new Date().toUTCString() } }),
+      });
+      await expect(
+        realWs403.synthesize({
+          text: 'Real 403',
+          voice: 'es-CO-GonzaloNeural',
+          rate: '+0%',
+          pitch: '+0Hz',
+        }),
+      ).rejects.toThrow(/handshake/i);
+      expect(Date.now() - t0).toBeLessThan(1_000);
+    } finally {
+      await new Promise<void>((resolve) => server403.close(() => resolve()));
+      resetEdgeDrmStateForTesting();
+    }
   });
 });
 
@@ -399,6 +725,72 @@ describe('TtsManager', () => {
     now += 5_000;
     await manager.synthesize('M5', settings);
     expect(edgeCalls).toBe(4); // Edge skipped
+  });
+
+  it('serves already-cached SAPI5 fallback phrases without blocking on Edge while Edge is failing or half-open', async () => {
+    let now = 1_000;
+    let edgeCalls = 0;
+    let sapiCalls = 0;
+    let edgeShouldFail = true;
+
+    const edgeMock: TtsProvider = {
+      name: 'edge',
+      async synthesize() {
+        edgeCalls += 1;
+        if (edgeShouldFail) {
+          throw new Error('Edge 403');
+        }
+        return { buffer: Buffer.from('EDGE_OK'), mimeType: 'audio/mpeg', provider: 'edge' };
+      },
+    };
+    const sapiMock: TtsProvider = {
+      name: 'sapi',
+      async synthesize(req) {
+        sapiCalls += 1;
+        return { buffer: Buffer.from(`SAPI:${req.text}`), mimeType: 'audio/wav', provider: 'sapi' };
+      },
+    };
+
+    const manager = new TtsManager({
+      edgeProvider: edgeMock,
+      sapiProvider: sapiMock,
+      edgeFailureThreshold: 3,
+      edgeCooldownMs: 60_000,
+      nowFn: () => now,
+    });
+
+    // 1st failure caches "Hola" in SAPI
+    const r1 = await manager.synthesize('Hola', settings);
+    expect(r1).toMatchObject({ provider: 'sapi', cacheHit: false, usedFallback: true });
+    expect(edgeCalls).toBe(1);
+    expect(sapiCalls).toBe(1);
+
+    // Repeating "Hola" while Edge is failing (consecutiveEdgeFailures === 1) must NOT call Edge again
+    const r2 = await manager.synthesize('Hola', settings);
+    expect(r2).toMatchObject({ provider: 'sapi', cacheHit: true, usedFallback: true });
+    expect(edgeCalls).toBe(1);
+    expect(sapiCalls).toBe(1);
+
+    // Trip breaker with 2 more uncached failures
+    await manager.synthesize('Otra 1', settings);
+    await manager.synthesize('Otra 2', settings);
+    expect(edgeCalls).toBe(3);
+
+    // Advance past cooldown (half-open window): cached SAPI phrase "Hola" STILL returns without probing Edge
+    now += 65_000;
+    const r3 = await manager.synthesize('Hola', settings);
+    expect(r3).toMatchObject({ provider: 'sapi', cacheHit: true, usedFallback: true });
+    expect(edgeCalls).toBe(3);
+
+    // Uncached phrase probes Edge; when Edge recovers, subsequent "Hola" returns to Edge
+    edgeShouldFail = false;
+    const r4 = await manager.synthesize('Nueva frase', settings);
+    expect(r4).toMatchObject({ provider: 'edge', cacheHit: false, usedFallback: false });
+    expect(edgeCalls).toBe(4);
+
+    const r5 = await manager.synthesize('Hola', settings);
+    expect(r5).toMatchObject({ provider: 'edge', cacheHit: false, usedFallback: false });
+    expect(edgeCalls).toBe(5);
   });
 
   it('dispose() delegates to edge and sapi providers', async () => {

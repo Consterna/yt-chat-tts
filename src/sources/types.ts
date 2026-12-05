@@ -1,10 +1,15 @@
 import type { ChatEvent, ChatPriority, ChatSourceName, SourceStatus } from '../shared/schemas.js';
 
+export type ChatModerationEvent =
+  | { kind: 'delete_message'; messageId: string }
+  | { kind: 'delete_author'; authorId: string; authorName?: string };
+
 export interface SourceCallbacks {
   onEvent: (event: ChatEvent) => void;
   onStatus: (status: SourceStatus) => void;
   onError?: (error: Error) => void;
   onDuplicate?: (event: ChatEvent) => void;
+  onModeration?: (moderation: ChatModerationEvent) => void;
 }
 
 export interface ChatSource {

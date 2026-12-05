@@ -7,6 +7,7 @@ import {
   computePriority,
   extractYouTubeTarget,
   FatalSourceError,
+  type ChatModerationEvent,
   type ChatSource,
   type SourceCallbacks,
 } from './types.js';
@@ -69,6 +70,12 @@ export interface GrpcProtoSnippet {
   new_sponsor_details?: { member_level_name?: string };
   member_milestone_chat_details?: { member_month?: number; user_comment?: string };
   membership_gifting_details?: { gift_memberships_count?: number };
+  user_banned_details?: {
+    banned_user_details?: { channel_id?: string; display_name?: string };
+    ban_type?: string | number;
+    ban_duration_seconds?: string | number;
+  };
+  message_deleted_details?: { deleted_message_id?: string };
 }
 
 export interface GrpcProtoMessage {
@@ -112,6 +119,8 @@ export interface GrpcSourceOptions {
   hl?: string;
   backlogGraceMs?: number;
   fetchTimeoutMs?: number;
+  eofContinueDelayMs?: number;
+  maxConsecutiveEmptyEofs?: number;
   fetchFn?: typeof fetch;
   clientFactory?: (endpoint: string) => Promise<GrpcChatClient>;
 }
@@ -181,12 +190,15 @@ export class GrpcOfficialSource implements ChatSource {
   private readonly hl: string;
   private readonly backlogGraceMs: number;
   private readonly fetchTimeoutMs: number;
+  private readonly eofContinueDelayMs: number;
+  private readonly maxConsecutiveEmptyEofs: number;
   private readonly fetchFn: typeof fetch;
   private readonly clientFactory?: (endpoint: string) => Promise<GrpcChatClient>;
 
   private client: GrpcChatClient | null = null;
   private stream: GrpcReadableStream | null = null;
   private fetchAbortController: AbortController | null = null;
+  private continueTimer: ReturnType<typeof setTimeout> | null = null;
   private stopped = false;
   private generation = 0;
   private lastLiveChatId: string | null = null;
@@ -200,6 +212,8 @@ export class GrpcOfficialSource implements ChatSource {
     this.hl = options.hl ?? 'es';
     this.backlogGraceMs = options.backlogGraceMs ?? 10_000;
     this.fetchTimeoutMs = options.fetchTimeoutMs ?? 10_000;
+    this.eofContinueDelayMs = options.eofContinueDelayMs ?? 250;
+    this.maxConsecutiveEmptyEofs = options.maxConsecutiveEmptyEofs ?? 3;
     this.fetchFn = options.fetchFn ?? fetch;
     this.clientFactory = options.clientFactory;
   }
@@ -301,125 +315,241 @@ export class GrpcOfficialSource implements ChatSource {
     const metadata = new grpc.Metadata();
     metadata.add('x-goog-api-key', this.apiKey);
 
-    const hadInitialPageToken = Boolean(this.nextPageToken);
-    const request: GrpcStreamListRequest = {
-      live_chat_id: liveChatId,
-      part: ['id', 'snippet', 'authorDetails'],
-      max_results: 200,
-      hl: this.hl,
-      ...(this.nextPageToken ? { page_token: this.nextPageToken } : {}),
-    };
-
-    this.quotaUnitsUsed += 5;
-    const stream = client.StreamList(request, metadata);
-    this.stream = stream;
-
-    callbacks.onStatus({
-      state: 'connecting',
-      activeProvider: 'grpc',
-      target,
-      resolvedVideoId,
-      message: 'Abriendo stream gRPC oficial...',
-      reconnectAttempts: 0,
-      quotaUnitsUsed: this.quotaUnitsUsed,
-    });
-
-    let hasConnected = false;
     let endedOffline = false;
-    const markConnected = () => {
-      if (hasConnected || this.stopped || this.generation !== currentGen) {
-        return;
-      }
-      hasConnected = true;
-      callbacks.onStatus({
-        state: 'connected',
-        activeProvider: 'grpc',
-        target,
-        resolvedVideoId,
-        message: `Conectado vía gRPC oficial (${this.quotaUnitsUsed} unidades de cuota usadas)`,
-        reconnectAttempts: 0,
-        quotaUnitsUsed: this.quotaUnitsUsed,
-      });
-    };
+    let consecutiveEmptyEofs = 0;
+    let hasProcessedInitialPage = false;
 
-    stream.on('metadata', () => {
-      markConnected();
-    });
-
-    let isFirstResponse = true;
-
-    stream.on('data', (response: GrpcStreamListResponse) => {
-      if (this.stopped || this.generation !== currentGen) {
+    const openStream = (isContinuation: boolean) => {
+      if (
+        this.stopped ||
+        this.generation !== currentGen ||
+        endedOffline ||
+        this.client !== client
+      ) {
         return;
       }
 
-      markConnected();
+      const hadInitialPageToken = Boolean(this.nextPageToken);
+      const request: GrpcStreamListRequest = {
+        live_chat_id: liveChatId,
+        part: ['id', 'snippet', 'authorDetails'],
+        max_results: 200,
+        hl: this.hl,
+        ...(this.nextPageToken ? { page_token: this.nextPageToken } : {}),
+      };
 
-      if (response.next_page_token) {
-        this.nextPageToken = response.next_page_token;
-      }
+      this.quotaUnitsUsed += 5;
+      const stream = client.StreamList(request, metadata);
+      this.stream = stream;
 
-      const shouldFilterBacklog = isFirstResponse && !hadInitialPageToken;
-      isFirstResponse = false;
-      const cutoffMs = connectionStartedAtMs - this.backlogGraceMs;
+      let streamConnectedEmitted = false;
+      let streamReceivedData = false;
+      let streamHadError = false;
 
-      if (Array.isArray(response.items)) {
-        for (const item of response.items) {
-          if (shouldFilterBacklog && item.snippet?.published_at) {
-            const publishedMs = Date.parse(item.snippet.published_at);
-            if (Number.isFinite(publishedMs) && publishedMs < cutoffMs) {
-              continue;
-            }
-          }
-
-          const event = this.mapProtoMessage(item);
-          if (event) {
-            callbacks.onEvent(event);
-          }
-        }
-      }
-
-      if (response.offline_at) {
-        endedOffline = true;
+      if (!isContinuation) {
         callbacks.onStatus({
-          state: 'disconnected',
+          state: 'connecting',
           activeProvider: 'grpc',
           target,
           resolvedVideoId,
-          message: `Transmisión finalizada (${response.offline_at})`,
+          message: 'Abriendo stream gRPC oficial...',
           reconnectAttempts: 0,
           quotaUnitsUsed: this.quotaUnitsUsed,
         });
-        void this.stopInternal();
-      }
-    });
-
-    stream.on('error', (err: Error) => {
-      if (this.stopped || this.generation !== currentGen || endedOffline) {
-        return;
-      }
-
-      const grpcFatalCodes = new Set<unknown>([3, 5, 7, 8, 16, '3', '5', '7', '8', '16']);
-      const errCode = (err as { code?: unknown })?.code;
-      const isGrpcFatal = errCode !== undefined && grpcFatalCodes.has(errCode);
-      if (isGrpcFatal) {
-        const fatal = new FatalSourceError(
-          `Error fatal gRPC (${String(errCode)}): ${err.message}`,
-          { cause: err },
-        );
-        callbacks.onError?.(fatal);
-        return;
+      } else {
+        streamConnectedEmitted = true;
+        callbacks.onStatus({
+          state: 'connected',
+          activeProvider: 'grpc',
+          target,
+          resolvedVideoId,
+          message: `Conectado vía gRPC oficial (${this.quotaUnitsUsed} unidades de cuota usadas)`,
+          reconnectAttempts: 0,
+          quotaUnitsUsed: this.quotaUnitsUsed,
+        });
       }
 
-      callbacks.onError?.(err);
-    });
+      const markStreamConnected = () => {
+        if (
+          streamConnectedEmitted ||
+          this.stopped ||
+          this.generation !== currentGen ||
+          endedOffline
+        ) {
+          return;
+        }
+        streamConnectedEmitted = true;
+        callbacks.onStatus({
+          state: 'connected',
+          activeProvider: 'grpc',
+          target,
+          resolvedVideoId,
+          message: `Conectado vía gRPC oficial (${this.quotaUnitsUsed} unidades de cuota usadas)`,
+          reconnectAttempts: 0,
+          quotaUnitsUsed: this.quotaUnitsUsed,
+        });
+      };
 
-    stream.on('end', () => {
-      if (this.stopped || this.generation !== currentGen || endedOffline) {
-        return;
-      }
-      callbacks.onError?.(new Error('El stream gRPC oficial terminó inesperadamente'));
-    });
+      stream.on('metadata', () => {
+        if (this.stopped || this.generation !== currentGen || this.stream !== stream) {
+          return;
+        }
+        markStreamConnected();
+      });
+
+      stream.on('data', (response: GrpcStreamListResponse) => {
+        if (
+          this.stopped ||
+          this.generation !== currentGen ||
+          endedOffline ||
+          this.stream !== stream
+        ) {
+          return;
+        }
+
+        streamReceivedData = true;
+        consecutiveEmptyEofs = 0;
+        markStreamConnected();
+
+        if (response.next_page_token) {
+          this.nextPageToken = response.next_page_token;
+        }
+
+        const shouldFilterBacklog = !hasProcessedInitialPage && !hadInitialPageToken;
+        hasProcessedInitialPage = true;
+        const cutoffMs = connectionStartedAtMs - this.backlogGraceMs;
+
+        if (Array.isArray(response.items)) {
+          for (const item of response.items) {
+            const rawType = String(item.snippet?.type ?? '');
+            if (rawType === 'CHAT_ENDED_EVENT' || rawType === '4') {
+              endedOffline = true;
+              callbacks.onStatus({
+                state: 'disconnected',
+                activeProvider: 'grpc',
+                target,
+                resolvedVideoId,
+                message: 'Chat en vivo finalizado por la transmisión (CHAT_ENDED_EVENT)',
+                reconnectAttempts: 0,
+                quotaUnitsUsed: this.quotaUnitsUsed,
+              });
+              void this.stopInternal();
+              return;
+            }
+
+            const moderation = this.mapProtoModeration(item);
+            if (moderation) {
+              callbacks.onModeration?.(moderation);
+              continue;
+            }
+
+            if (shouldFilterBacklog && item.snippet?.published_at) {
+              const publishedMs = Date.parse(item.snippet.published_at);
+              if (Number.isFinite(publishedMs) && publishedMs < cutoffMs) {
+                continue;
+              }
+            }
+
+            const event = this.mapProtoMessage(item);
+            if (event) {
+              callbacks.onEvent(event);
+            }
+          }
+        }
+
+        if (response.offline_at) {
+          endedOffline = true;
+          callbacks.onStatus({
+            state: 'disconnected',
+            activeProvider: 'grpc',
+            target,
+            resolvedVideoId,
+            message: `Transmisión finalizada (${response.offline_at})`,
+            reconnectAttempts: 0,
+            quotaUnitsUsed: this.quotaUnitsUsed,
+          });
+          void this.stopInternal();
+        }
+      });
+
+      stream.on('error', (err: Error) => {
+        if (
+          this.stopped ||
+          this.generation !== currentGen ||
+          endedOffline ||
+          this.stream !== stream
+        ) {
+          return;
+        }
+        streamHadError = true;
+
+        const grpcFatalCodes = new Set<unknown>([3, 5, 7, 8, 16, '3', '5', '7', '8', '16']);
+        const errCode = (err as { code?: unknown })?.code;
+        const isGrpcFatal = errCode !== undefined && grpcFatalCodes.has(errCode);
+        if (isGrpcFatal) {
+          const fatal = new FatalSourceError(
+            `Error fatal gRPC (${String(errCode)}): ${err.message}`,
+            { cause: err },
+          );
+          callbacks.onError?.(fatal);
+          return;
+        }
+
+        callbacks.onError?.(err);
+      });
+
+      stream.on('end', () => {
+        if (
+          this.stopped ||
+          this.generation !== currentGen ||
+          endedOffline ||
+          streamHadError ||
+          this.stream !== stream
+        ) {
+          return;
+        }
+
+        // Normal StreamList server EOF: detach ended stream and reopen with nextPageToken
+        this.stream = null;
+        try {
+          stream.removeAllListeners();
+          stream.on('error', () => undefined);
+        } catch {
+          // Ignore listener cleanup errors
+        }
+
+        if (!streamReceivedData) {
+          consecutiveEmptyEofs += 1;
+          if (consecutiveEmptyEofs >= this.maxConsecutiveEmptyEofs) {
+            callbacks.onError?.(
+              new Error('El stream gRPC oficial cerró repetidamente sin datos ni continuación'),
+            );
+            return;
+          }
+        }
+
+        const delayMs = streamReceivedData
+          ? this.eofContinueDelayMs
+          : Math.max(this.eofContinueDelayMs, 500) * consecutiveEmptyEofs;
+
+        this.clearContinueTimer();
+        const timer = setTimeout(() => {
+          this.continueTimer = null;
+          if (this.stopped || this.generation !== currentGen || endedOffline) {
+            return;
+          }
+          try {
+            openStream(true);
+          } catch (err) {
+            callbacks.onError?.(err instanceof Error ? err : new Error(String(err)));
+          }
+        }, delayMs);
+        timer.unref?.();
+        this.continueTimer = timer;
+      });
+    };
+
+    openStream(false);
   }
 
   async stop(): Promise<void> {
@@ -427,8 +557,16 @@ export class GrpcOfficialSource implements ChatSource {
     await this.stopInternal();
   }
 
+  private clearContinueTimer(): void {
+    if (this.continueTimer !== null) {
+      clearTimeout(this.continueTimer);
+      this.continueTimer = null;
+    }
+  }
+
   private async stopInternal(): Promise<void> {
     this.stopped = true;
+    this.clearContinueTimer();
     if (this.fetchAbortController) {
       this.fetchAbortController.abort();
       this.fetchAbortController = null;
@@ -545,6 +683,36 @@ export class GrpcOfficialSource implements ChatSource {
     return activeLiveChatId;
   }
 
+  private mapProtoModeration(msg: GrpcProtoMessage): ChatModerationEvent | null {
+    const snippet = msg.snippet;
+    if (!snippet) {
+      return null;
+    }
+    const rawType = String(snippet.type ?? '');
+
+    if (
+      rawType === 'TOMBSTONE' ||
+      rawType === '2' ||
+      rawType === 'MESSAGE_DELETED_EVENT' ||
+      rawType === '8'
+    ) {
+      const deletedId =
+        snippet.message_deleted_details?.deleted_message_id?.trim() || msg.id?.trim();
+      return deletedId ? { kind: 'delete_message', messageId: deletedId } : null;
+    }
+
+    if (rawType === 'USER_BANNED_EVENT' || rawType === '10') {
+      const banned = snippet.user_banned_details?.banned_user_details;
+      const authorId = banned?.channel_id?.trim() || '';
+      const authorName = banned?.display_name?.trim() || undefined;
+      if (authorId || authorName) {
+        return { kind: 'delete_author', authorId, authorName };
+      }
+    }
+
+    return null;
+  }
+
   private mapProtoMessage(msg: GrpcProtoMessage): ChatEvent | null {
     const id = msg.id?.trim();
     const snippet = msg.snippet;
@@ -566,6 +734,8 @@ export class GrpcOfficialSource implements ChatSource {
     let amountDisplay: string | undefined;
     let amountMicros: number | undefined;
     let currency: string | undefined;
+    let memberMonths: number | undefined;
+    let isMilestone = false;
 
     const parseAmountMicros = (raw: string | number | undefined): number | undefined => {
       if (raw === undefined || raw === null || raw === '') {
@@ -584,17 +754,18 @@ export class GrpcOfficialSource implements ChatSource {
     } else if (rawType === 'SUPER_CHAT_EVENT' || rawType === '15') {
       kind = 'superchat';
       isSuperChat = true;
-      text = snippet.super_chat_details?.user_comment?.trim() || displayMsg || 'Super Chat';
+      text = snippet.super_chat_details
+        ? snippet.super_chat_details.user_comment?.trim() || 'Super Chat'
+        : displayMsg || 'Super Chat';
       amountDisplay = snippet.super_chat_details?.amount_display_string?.trim() || undefined;
       amountMicros = parseAmountMicros(snippet.super_chat_details?.amount_micros);
       currency = snippet.super_chat_details?.currency?.trim() || undefined;
     } else if (rawType === 'SUPER_STICKER_EVENT' || rawType === '16') {
       kind = 'supersticker';
       isSuperChat = true;
-      text =
-        snippet.super_sticker_details?.super_sticker_metadata?.alt_text?.trim() ||
-        displayMsg ||
-        'Super Sticker';
+      text = snippet.super_sticker_details
+        ? snippet.super_sticker_details.super_sticker_metadata?.alt_text?.trim() || 'Super Sticker'
+        : displayMsg || 'Super Sticker';
       amountDisplay = snippet.super_sticker_details?.amount_display_string?.trim() || undefined;
       amountMicros = parseAmountMicros(snippet.super_sticker_details?.amount_micros);
       currency = snippet.super_sticker_details?.currency?.trim() || undefined;
@@ -604,10 +775,18 @@ export class GrpcOfficialSource implements ChatSource {
       text = displayMsg || `Nuevo miembro (${levelName})`;
     } else if (rawType === 'MEMBER_MILESTONE_CHAT_EVENT' || rawType === '17') {
       kind = 'membership';
-      text =
-        snippet.member_milestone_chat_details?.user_comment?.trim() ||
-        displayMsg ||
-        'Aniversario de miembro';
+      isMilestone = true;
+      const rawMonths = snippet.member_milestone_chat_details?.member_month;
+      if (typeof rawMonths === 'number' && Number.isFinite(rawMonths) && rawMonths > 0) {
+        memberMonths = Math.floor(rawMonths);
+      }
+      const comment = snippet.member_milestone_chat_details?.user_comment?.trim() || '';
+      const monthFallback = memberMonths
+        ? `${memberMonths} ${memberMonths === 1 ? 'mes' : 'meses'} como miembro`
+        : 'Aniversario de miembro';
+      text = snippet.member_milestone_chat_details
+        ? comment || monthFallback
+        : displayMsg || monthFallback;
     } else if (rawType === 'MEMBERSHIP_GIFTING_EVENT' || rawType === '18') {
       kind = 'gift_membership';
       const rawCount = snippet.membership_gifting_details?.gift_memberships_count;
@@ -637,6 +816,8 @@ export class GrpcOfficialSource implements ChatSource {
       amountDisplay,
       amountMicros: Number.isFinite(amountMicros) ? amountMicros : undefined,
       currency,
+      ...(memberMonths !== undefined ? { memberMonths } : {}),
+      ...(isMilestone ? { isMilestone: true } : {}),
       publishedAt: snippet.published_at || new Date().toISOString(),
     };
   }

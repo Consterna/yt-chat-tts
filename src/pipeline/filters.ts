@@ -3,13 +3,38 @@ import type { ChatEvent, FilterSettings, TtsSettings } from '../shared/schemas.j
 export type FilterDecision =
   { allowed: true; sanitizedText: string } | { allowed: false; reason: string };
 
-const URL_REGEX = /(?:https?:\/\/|www\.)\S+/gi;
+const URL_REGEX =
+  /(?:https?:\/\/|www\.)\S+|(?<![@\w/.])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:(?:(?:com|net|org|edu|gov|co)\.[a-z]{2}|com|net|org|edu|gov|io|gg|tv|xyz|info|biz|site|online|store|shop|dev|link|click|cc|fm)(?:[/?#][^\s]*)?|(?:me|co|es|mx|ar|cl|pe|uy|ec|ve|bo|py|br|us|uk|de|fr|it|pt|ca|jp|ru|ai|app|ly|be|ee|to|vc|sh|gl|gd|page|club|pro|top|vip|fun|win|stream|watch|video|news|blog|tech|cloud|chat|social|games|gaming)\/[^\s]+)(?=$|[\s,.;:!?)"'\]>])/gi;
+
 const SEGMENTER = new Intl.Segmenter('es', { granularity: 'grapheme' });
 const EMOJI_REGEX =
   /(?:[\u{1F1E6}-\u{1F1FF}]{2}|[0-9#*]\u{FE0F}?\u{20E3}|(?![©®™]$)[\p{Emoji_Presentation}\p{Extended_Pictographic}])/u;
 const LETTER_REGEX = /\p{L}/gu;
 const UPPER_REGEX = /\p{Lu}/gu;
+const ALNUM_REGEX = /[\p{L}\p{N}]/u;
 const MAX_COOLDOWN_ENTRIES = 1_000;
+
+export function normalizeUserHandle(raw: string): string {
+  return raw.trim().replace(/^@+/, '').toLowerCase();
+}
+
+export function normalizeForWordMatch(text: string): string {
+  return text
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+}
+
+export function stripEmojisForSpeech(text: string): string {
+  let result = '';
+  for (const segment of SEGMENTER.segment(text)) {
+    const cluster = segment.segment;
+    if (!EMOJI_REGEX.test(cluster)) {
+      result += cluster;
+    }
+  }
+  return result.replace(/\s+/g, ' ').trim();
+}
 
 export class MessageFilterPipeline {
   private readonly lastSpokenAt = new Map<string, number>();
@@ -22,20 +47,29 @@ export class MessageFilterPipeline {
     if (this.hasArrayChanged(this.rawBlockedUsers, filters.blockedUsers)) {
       this.rawBlockedUsers = [...filters.blockedUsers];
       this.cachedBlockedUsers = new Set(
-        this.rawBlockedUsers.map((u) => u.trim().toLowerCase()).filter(Boolean),
+        this.rawBlockedUsers.map((u) => normalizeUserHandle(u)).filter(Boolean),
       );
     }
 
-    const normAuthor = event.authorName.trim().toLowerCase();
+    const normAuthor = normalizeUserHandle(event.authorName);
     const normId = event.authorId ? event.authorId.trim().toLowerCase() : '';
     if (
-      this.cachedBlockedUsers.has(normAuthor) ||
+      (normAuthor && this.cachedBlockedUsers.has(normAuthor)) ||
       (normId && this.cachedBlockedUsers.has(normId))
     ) {
       return { allowed: false, reason: 'blocked_user' };
     }
 
-    const isPrivileged = event.priority === 'superchat';
+    if (filters.ignoreOwner && event.isOwner && event.kind === 'text') {
+      return { allowed: false, reason: 'owner_ignored' };
+    }
+
+    const isPrivileged =
+      event.priority === 'superchat' ||
+      event.kind === 'superchat' ||
+      event.kind === 'supersticker' ||
+      event.kind === 'membership' ||
+      event.kind === 'gift_membership';
 
     if (
       filters.readMembersOnly &&
@@ -52,14 +86,20 @@ export class MessageFilterPipeline {
     if (this.hasArrayChanged(this.rawBlockedWords, filters.blockedWords)) {
       this.rawBlockedWords = [...filters.blockedWords];
       this.cachedBlockedWords = this.rawBlockedWords
-        .map((w) => w.trim().toLowerCase())
+        .map((w) => normalizeForWordMatch(w.trim()))
         .filter(Boolean);
     }
 
-    const lowerRaw = rawTrimmed.toLowerCase();
-    for (const normalizedWord of this.cachedBlockedWords) {
-      if (normalizedWord && lowerRaw.includes(normalizedWord)) {
-        return { allowed: false, reason: 'blocked_word' };
+    if (this.cachedBlockedWords.length > 0) {
+      const normalizedRaw = normalizeForWordMatch(rawTrimmed);
+      const normalizedAuthor = normalizeForWordMatch(event.authorName);
+      for (const normalizedWord of this.cachedBlockedWords) {
+        if (
+          normalizedWord &&
+          (normalizedRaw.includes(normalizedWord) || normalizedAuthor.includes(normalizedWord))
+        ) {
+          return { allowed: false, reason: 'blocked_word' };
+        }
       }
     }
 
@@ -67,7 +107,7 @@ export class MessageFilterPipeline {
       return { allowed: false, reason: 'bot_command' };
     }
 
-    const userKey = event.authorId || event.authorName.toLowerCase();
+    const userKey = event.authorId || normAuthor;
     if (!isPrivileged && filters.cooldownMs > 0) {
       const last = this.lastSpokenAt.get(userKey);
       if (last !== undefined && nowMs - last < filters.cooldownMs) {
@@ -94,8 +134,11 @@ export class MessageFilterPipeline {
       }
     }
 
-    if (!sanitized && event.kind === 'text') {
-      return { allowed: false, reason: 'empty_after_sanitize' };
+    if (event.kind === 'text') {
+      const speakable = stripEmojisForSpeech(sanitized);
+      if (!sanitized || !ALNUM_REGEX.test(speakable)) {
+        return { allowed: false, reason: 'empty_after_sanitize' };
+      }
     }
 
     if (!isPrivileged && filters.cooldownMs > 0) {
@@ -176,31 +219,121 @@ export class MessageFilterPipeline {
   }
 }
 
+function formatSpokenAuthor(authorName: string): string {
+  const withoutAt = authorName.trim().replace(/^@+/, '').trim();
+  const withoutEmojis = stripEmojisForSpeech(withoutAt);
+  return withoutEmojis || 'Usuario';
+}
+
+function renderTemplate(
+  template: string,
+  replacements: Record<string, string>,
+  omitTextPlaceholder: boolean,
+): string {
+  let effectiveTemplate = template;
+  if (omitTextPlaceholder) {
+    effectiveTemplate = effectiveTemplate
+      .replace(/\s*[:\-–—,]\s*\{text\}/g, '')
+      .replace(/\s*\{text\}/g, '');
+  }
+  return effectiveTemplate
+    .replace(/\{(?:author|amount|text)\}/g, (tok) => replacements[tok] ?? tok)
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 export function formatSpokenText(
   event: ChatEvent,
   sanitizedText: string,
   tts: TtsSettings,
 ): string {
+  const spokenAuthor = formatSpokenAuthor(event.authorName);
+  const spokenBody = stripEmojisForSpeech(sanitizedText);
+
   if (event.kind === 'superchat' || event.kind === 'supersticker') {
-    const replacements: Record<string, string> = {
-      '{author}': event.authorName,
-      '{amount}': event.amountDisplay ?? 'Super Chat',
-      '{text}': sanitizedText,
-    };
-    return tts.superchatTemplate
-      .replace(/\{(?:author|amount|text)\}/g, (tok) => replacements[tok] ?? tok)
-      .trim();
+    const normalizedAmount = event.amountDisplay?.trim() ?? '';
+    const lowerBody = spokenBody.toLowerCase();
+    const isCommentless =
+      !spokenBody ||
+      !ALNUM_REGEX.test(spokenBody) ||
+      lowerBody === 'super chat' ||
+      lowerBody === 'super sticker' ||
+      (Boolean(normalizedAmount) && spokenBody === normalizedAmount);
+    const amountFallback = event.kind === 'supersticker' ? 'un Super Sticker' : 'un Super Chat';
+
+    return renderTemplate(
+      tts.superchatTemplate,
+      {
+        '{author}': spokenAuthor,
+        '{amount}': normalizedAmount || amountFallback,
+        '{text}': spokenBody,
+      },
+      isCommentless,
+    );
   }
 
-  if (event.kind === 'membership' || event.kind === 'gift_membership') {
-    const replacements: Record<string, string> = {
-      '{author}': event.authorName,
-      '{text}': sanitizedText,
-    };
-    return tts.memberTemplate
-      .replace(/\{(?:author|text)\}/g, (tok) => replacements[tok] ?? tok)
-      .trim();
+  if (event.kind === 'gift_membership') {
+    if (!spokenBody || !ALNUM_REGEX.test(spokenBody)) {
+      return `${spokenAuthor} regaló membresías`;
+    }
+    const template = tts.giftMembershipTemplate || '{author}: {text}';
+    const cleanedBody = spokenBody.replace(/^@+/, '').trim();
+    if (
+      template === '{author}: {text}' &&
+      normalizeForWordMatch(cleanedBody).startsWith(normalizeForWordMatch(spokenAuthor))
+    ) {
+      return cleanedBody;
+    }
+    return renderTemplate(
+      template,
+      {
+        '{author}': spokenAuthor,
+        '{text}': spokenBody,
+      },
+      false,
+    );
   }
 
-  return tts.speakAuthor ? `${event.authorName} dice: ${sanitizedText}` : sanitizedText;
+  if (event.kind === 'membership') {
+    if (event.isMilestone) {
+      if (event.memberMonths) {
+        const monthPhrase = `${event.memberMonths} ${event.memberMonths === 1 ? 'mes' : 'meses'} como miembro`;
+        const lowerBody = spokenBody.toLowerCase();
+        const isGeneric =
+          !spokenBody ||
+          !ALNUM_REGEX.test(spokenBody) ||
+          lowerBody === monthPhrase.toLowerCase() ||
+          lowerBody === 'aniversario de miembro';
+        return isGeneric
+          ? `${spokenAuthor} lleva ${monthPhrase}`
+          : `${spokenAuthor} lleva ${monthPhrase}: ${spokenBody}`;
+      }
+      const cleanedMilestoneBody = spokenBody.replace(/[\s:,\-–—]+$/u, '').trim();
+      const lowerBody = cleanedMilestoneBody.toLowerCase();
+      const isGeneric =
+        !cleanedMilestoneBody ||
+        !ALNUM_REGEX.test(cleanedMilestoneBody) ||
+        lowerBody === 'aniversario de miembro';
+      return isGeneric
+        ? `Aniversario de miembro ${spokenAuthor}`
+        : `${spokenAuthor}, ${cleanedMilestoneBody}`;
+    }
+
+    const isGenericNewMember =
+      !spokenBody || !ALNUM_REGEX.test(spokenBody) || spokenBody.toLowerCase() === 'nuevo miembro';
+    return renderTemplate(
+      tts.memberTemplate,
+      {
+        '{author}': spokenAuthor,
+        '{text}': spokenBody,
+      },
+      isGenericNewMember,
+    );
+  }
+
+  if (!spokenBody || !ALNUM_REGEX.test(spokenBody)) {
+    return '';
+  }
+
+  return tts.speakAuthor ? `${spokenAuthor} dice: ${spokenBody}` : spokenBody;
 }

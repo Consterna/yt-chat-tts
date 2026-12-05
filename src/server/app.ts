@@ -2,7 +2,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import fastifyStatic from '@fastify/static';
 import fastifyWebsocket from '@fastify/websocket';
-import Fastify, { type FastifyInstance } from 'fastify';
+import Fastify, { type FastifyInstance, type FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import type { RuntimeController } from '../pipeline/runtime.js';
 import {
@@ -10,6 +10,7 @@ import {
   WsClientMessageSchema,
   type WsServerMessage,
 } from '../shared/schemas.js';
+import { listEdgeVoices } from '../tts/edge-tts-provider.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, '../../public');
@@ -77,6 +78,120 @@ interface WsClientMeta {
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function validateOriginAndFetchSite(
+  req: FastifyRequest,
+): { ok: true } | { ok: false; reason: string } {
+  const rawFetchSite = req.headers['sec-fetch-site'];
+  if (rawFetchSite !== undefined) {
+    if (typeof rawFetchSite !== 'string') {
+      return { ok: false, reason: 'Encabezado Sec-Fetch-Site inválido' };
+    }
+    const fetchSite = rawFetchSite.trim().toLowerCase();
+    if (!fetchSite || (fetchSite !== 'same-origin' && fetchSite !== 'none')) {
+      return { ok: false, reason: 'Solicitud cross-site bloqueada' };
+    }
+  }
+
+  const rawOrigin = req.headers.origin;
+  if (rawOrigin !== undefined) {
+    if (typeof rawOrigin !== 'string') {
+      return { ok: false, reason: 'Encabezado Origin inválido' };
+    }
+    const origin = rawOrigin.trim();
+    if (!origin) {
+      return { ok: false, reason: 'Encabezado Origin vacío no permitido' };
+    }
+    if (origin.toLowerCase() === 'null') {
+      return { ok: false, reason: 'Origen nulo no permitido' };
+    }
+    let originUrl: URL;
+    try {
+      originUrl = new URL(origin);
+    } catch {
+      return { ok: false, reason: 'Encabezado Origin inválido' };
+    }
+    if (originUrl.protocol !== 'http:' && originUrl.protocol !== 'https:') {
+      return { ok: false, reason: 'Esquema de origen no permitido' };
+    }
+    if (
+      originUrl.pathname !== '/' ||
+      originUrl.search !== '' ||
+      originUrl.hash !== '' ||
+      originUrl.username !== '' ||
+      originUrl.password !== '' ||
+      origin.endsWith('/')
+    ) {
+      return { ok: false, reason: 'Formato de encabezado Origin inválido' };
+    }
+    const rawHost = req.headers.host;
+    if (typeof rawHost !== 'string' || !rawHost.trim()) {
+      return { ok: false, reason: 'Encabezado Host requerido' };
+    }
+    const hostHeader = rawHost.trim();
+    let expectedUrl: URL;
+    try {
+      expectedUrl = new URL(`${originUrl.protocol}//${hostHeader}`);
+    } catch {
+      return { ok: false, reason: 'Encabezado Host inválido' };
+    }
+    if (
+      expectedUrl.pathname !== '/' ||
+      expectedUrl.search !== '' ||
+      expectedUrl.hash !== '' ||
+      expectedUrl.username !== '' ||
+      expectedUrl.password !== '' ||
+      hostHeader.includes('/')
+    ) {
+      return { ok: false, reason: 'Encabezado Host inválido' };
+    }
+    if (originUrl.origin.toLowerCase() !== expectedUrl.origin.toLowerCase()) {
+      return { ok: false, reason: 'Origen no permitido para este host local' };
+    }
+  }
+
+  return { ok: true };
+}
+
+function validateJsonContentType(
+  req: FastifyRequest,
+  allowEmptyNonBrowserPost: boolean,
+): { ok: true } | { ok: false; reason: string } {
+  const rawCt = req.headers['content-type'];
+  if (rawCt !== undefined) {
+    if (typeof rawCt !== 'string') {
+      return { ok: false, reason: 'Se requiere Content-Type: application/json' };
+    }
+    const mediaType = rawCt.split(';', 1)[0]?.trim().toLowerCase() ?? '';
+    if (mediaType === 'application/json') {
+      return { ok: true };
+    }
+    return { ok: false, reason: 'Se requiere Content-Type: application/json' };
+  }
+
+  if (!allowEmptyNonBrowserPost) {
+    return { ok: false, reason: 'Se requiere Content-Type: application/json' };
+  }
+
+  const rawContentLength = req.headers['content-length'];
+  const parsedContentLength = rawContentLength !== undefined ? Number(rawContentLength) : 0;
+  const hasBody =
+    (rawContentLength !== undefined &&
+      (!Number.isFinite(parsedContentLength) || parsedContentLength > 0)) ||
+    req.headers['transfer-encoding'] !== undefined;
+  const hasBrowserHeaders =
+    req.headers.origin !== undefined ||
+    req.headers['sec-fetch-site'] !== undefined ||
+    req.headers['sec-fetch-mode'] !== undefined ||
+    req.headers['sec-fetch-dest'] !== undefined ||
+    req.headers.referer !== undefined;
+
+  if (hasBody || hasBrowserHeaders) {
+    return { ok: false, reason: 'Se requiere Content-Type: application/json' };
+  }
+
+  return { ok: true };
 }
 
 export async function buildServer(options: ServerOptions): Promise<FastifyInstance> {
@@ -224,42 +339,72 @@ export async function buildServer(options: ServerOptions): Promise<FastifyInstan
     return runtime.getSnapshot();
   });
 
-  app.patch('/api/config', async (req, reply) => {
-    const parsed = ConfigPatchSchema.safeParse(req.body);
-    if (!parsed.success) {
-      return reply.code(400).send({
-        error: 'Configuración inválida',
-        issues: parsed.error.issues,
-      });
-    }
-    const updated = await runtime.updateConfig(parsed.data);
-    return updated;
-  });
-
-  app.post('/api/control/:action', async (req, reply) => {
-    const params = req.params as { action?: string };
-    const action = params.action ?? '';
-
-    if (action === 'test_speech') {
-      const body = TestSpeechBodySchema.safeParse(req.body ?? {});
-      if (!body.success) {
-        return reply.code(400).send({ error: 'Texto inválido' });
+  app.patch(
+    '/api/config',
+    {
+      onRequest: async (req, reply) => {
+        const originCheck = validateOriginAndFetchSite(req);
+        if (!originCheck.ok) {
+          return reply.code(403).send({ error: originCheck.reason });
+        }
+        const ctCheck = validateJsonContentType(req, false);
+        if (!ctCheck.ok) {
+          return reply.code(415).send({ error: ctCheck.reason });
+        }
+      },
+    },
+    async (req, reply) => {
+      const parsed = ConfigPatchSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return reply.code(400).send({
+          error: 'Configuración inválida',
+          issues: parsed.error.issues,
+        });
       }
-      await runtime.speakTestMessage(body.data.text);
-      return { ok: true };
-    }
+      const updated = await runtime.updateConfig(parsed.data);
+      return updated;
+    },
+  );
 
-    const candidate = {
-      ...(isPlainObject(req.body) ? req.body : {}),
-      type: action,
-    };
-    const mapped = WsClientMessageSchema.safeParse(candidate);
-    if (!mapped.success) {
-      return reply.code(400).send({ error: `Acción no soportada: ${action}` });
-    }
-    await runtime.handleClientMessage(mapped.data);
-    return { ok: true };
-  });
+  app.post(
+    '/api/control/:action',
+    {
+      onRequest: async (req, reply) => {
+        const originCheck = validateOriginAndFetchSite(req);
+        if (!originCheck.ok) {
+          return reply.code(403).send({ error: originCheck.reason });
+        }
+        const ctCheck = validateJsonContentType(req, true);
+        if (!ctCheck.ok) {
+          return reply.code(415).send({ error: ctCheck.reason });
+        }
+      },
+    },
+    async (req, reply) => {
+      const params = req.params as { action?: string };
+      const action = params.action ?? '';
+
+      if (action === 'test_speech') {
+        const body = TestSpeechBodySchema.safeParse(req.body ?? {});
+        if (!body.success) {
+          return reply.code(400).send({ error: 'Texto inválido' });
+        }
+        await runtime.speakTestMessage(body.data.text);
+        return { ok: true };
+      }
+
+      const candidate = {
+        ...(isPlainObject(req.body) ? req.body : {}),
+        type: action,
+      };
+      const mapped = WsClientMessageSchema.safeParse(candidate);
+      if (!mapped.success) {
+        return reply.code(400).send({ error: `Acción no soportada: ${action}` });
+      }
+      await runtime.handleClientMessage(mapped.data);
+      return { ok: true };
+    },
+  );
 
   app.get('/api/audio/:id', async (req, reply) => {
     const params = req.params as { id?: string };
@@ -280,18 +425,8 @@ export async function buildServer(options: ServerOptions): Promise<FastifyInstan
     if (cachedVoices) {
       return { voices: cachedVoices };
     }
-    let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const { listVoices } = await import('edge-tts-universal');
-      const remotePromise = listVoices();
-      remotePromise.catch(() => undefined);
-      const remote = await Promise.race([
-        remotePromise,
-        new Promise<null>((resolve) => {
-          timeoutTimer = setTimeout(() => resolve(null), 4_000);
-          timeoutTimer.unref?.();
-        }),
-      ]);
+      const remote = await listEdgeVoices({ timeoutMs: 4_000 });
       if (Array.isArray(remote) && remote.length > 0) {
         cachedVoices = remote
           .filter(
@@ -321,61 +456,69 @@ export async function buildServer(options: ServerOptions): Promise<FastifyInstan
       }
     } catch {
       // Offline fallback below
-    } finally {
-      if (timeoutTimer !== undefined) {
-        clearTimeout(timeoutTimer);
-      }
     }
     return { voices: FALLBACK_VOICES };
   });
 
-  app.get('/ws', { websocket: true }, (socket, req) => {
-    const url = new URL(req.url, 'http://127.0.0.1');
-    const role = url.searchParams.get('role') === 'player' ? 'player' : 'dock';
-    const ws = socket as unknown as WsSocketLike;
-    sockets.set(ws, { role, alive: true });
-    updatePlayerCount();
-
-    const snapshotMsg: WsServerMessage = {
-      type: 'snapshot',
-      payload: runtime.getSnapshot(),
-    };
-    safeSend(ws, JSON.stringify(snapshotMsg));
-
-    ws.on('pong', () => {
-      const meta = sockets.get(ws);
-      if (meta) {
-        meta.alive = true;
-      }
-    });
-
-    ws.on('message', (raw) => {
-      try {
-        const text = Buffer.isBuffer(raw)
-          ? raw.toString('utf8')
-          : Array.isArray(raw)
-            ? Buffer.concat(raw).toString('utf8')
-            : raw instanceof ArrayBuffer
-              ? Buffer.from(raw).toString('utf8')
-              : String(raw);
-        const json = JSON.parse(text) as unknown;
-        const parsed = WsClientMessageSchema.safeParse(json);
-        if (parsed.success) {
-          void runtime.handleClientMessage(parsed.data);
+  app.get(
+    '/ws',
+    {
+      websocket: true,
+      onRequest: async (req, reply) => {
+        const originCheck = validateOriginAndFetchSite(req);
+        if (!originCheck.ok) {
+          return reply.code(403).send({ error: originCheck.reason });
         }
-      } catch {
-        // Ignore malformed client frames
-      }
-    });
+      },
+    },
+    (socket, req) => {
+      const url = new URL(req.url, 'http://127.0.0.1');
+      const role = url.searchParams.get('role') === 'player' ? 'player' : 'dock';
+      const ws = socket as unknown as WsSocketLike;
+      sockets.set(ws, { role, alive: true });
+      updatePlayerCount();
 
-    ws.on('error', () => {
-      unregisterSocket(ws);
-    });
+      const snapshotMsg: WsServerMessage = {
+        type: 'snapshot',
+        payload: runtime.getSnapshot(),
+      };
+      safeSend(ws, JSON.stringify(snapshotMsg));
 
-    ws.on('close', () => {
-      unregisterSocket(ws);
-    });
-  });
+      ws.on('pong', () => {
+        const meta = sockets.get(ws);
+        if (meta) {
+          meta.alive = true;
+        }
+      });
+
+      ws.on('message', (raw) => {
+        try {
+          const text = Buffer.isBuffer(raw)
+            ? raw.toString('utf8')
+            : Array.isArray(raw)
+              ? Buffer.concat(raw).toString('utf8')
+              : raw instanceof ArrayBuffer
+                ? Buffer.from(raw).toString('utf8')
+                : String(raw);
+          const json = JSON.parse(text) as unknown;
+          const parsed = WsClientMessageSchema.safeParse(json);
+          if (parsed.success) {
+            void runtime.handleClientMessage(parsed.data);
+          }
+        } catch {
+          // Ignore malformed client frames
+        }
+      });
+
+      ws.on('error', () => {
+        unregisterSocket(ws);
+      });
+
+      ws.on('close', () => {
+        unregisterSocket(ws);
+      });
+    },
+  );
 
   return app;
 }

@@ -145,6 +145,13 @@ export class TtsManager {
       return this.synthesizeSapiFallback(request, settings, options);
     }
 
+    if (settings.engineMode === 'auto' && this.consecutiveEdgeFailures > 0) {
+      const cachedFallback = this.getCachedSapiFallback(request, settings);
+      if (cachedFallback) {
+        return cachedFallback;
+      }
+    }
+
     const isHalfOpenProbe = this.circuitOpenUntilMs > 0 && this.circuitOpenUntilMs <= now;
 
     try {
@@ -185,11 +192,10 @@ export class TtsManager {
     }
   }
 
-  private async synthesizeSapiFallback(
+  private getCachedSapiFallback(
     request: TtsSynthesisRequest,
     settings: TtsSettings,
-    options?: TtsSynthesisOptions,
-  ): Promise<SynthesizedSpeech> {
+  ): SynthesizedSpeech | null {
     const fallbackId = buildAudioCacheId({
       provider: 'sapi',
       voice: settings.voice,
@@ -197,17 +203,36 @@ export class TtsManager {
       pitch: settings.pitch,
       text: request.text,
     });
-
     const cachedFallback = this.cache.get(fallbackId);
-    if (cachedFallback) {
-      return {
-        audioId: cachedFallback.id,
-        mimeType: cachedFallback.mimeType,
-        provider: 'sapi',
-        cacheHit: true,
-        usedFallback: true,
-      };
+    if (!cachedFallback) {
+      return null;
     }
+    return {
+      audioId: cachedFallback.id,
+      mimeType: cachedFallback.mimeType,
+      provider: 'sapi',
+      cacheHit: true,
+      usedFallback: true,
+    };
+  }
+
+  private async synthesizeSapiFallback(
+    request: TtsSynthesisRequest,
+    settings: TtsSettings,
+    options?: TtsSynthesisOptions,
+  ): Promise<SynthesizedSpeech> {
+    const cachedFallback = this.getCachedSapiFallback(request, settings);
+    if (cachedFallback) {
+      return cachedFallback;
+    }
+
+    const fallbackId = buildAudioCacheId({
+      provider: 'sapi',
+      voice: settings.voice,
+      rate: settings.rate,
+      pitch: settings.pitch,
+      text: request.text,
+    });
 
     const fallbackResult = await this.sapiProvider.synthesize(request, options);
     this.cache.set({

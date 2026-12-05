@@ -4,6 +4,7 @@ import {
   computePriority,
   extractYouTubeTarget,
   FatalSourceError,
+  type ChatModerationEvent,
   type ChatSource,
   type SourceCallbacks,
 } from './types.js';
@@ -142,6 +143,7 @@ function toIsoTimestamp(usec: string | number | undefined, fallbackMs: number): 
 export interface InnerTubeSourceOptions {
   backlogGraceMs?: number;
   connectTimeoutMs?: number;
+  firstPollTimeoutMs?: number;
   youtubeiLoader?: () => Promise<YoutubeiModule>;
   innertubeClient?: Innertube;
 }
@@ -217,12 +219,14 @@ export class InnerTubeSource implements ChatSource {
   readonly name = 'innertube' as const;
   private readonly backlogGraceMs: number;
   private readonly connectTimeoutMs: number;
+  private readonly firstPollTimeoutMs: number;
   private readonly youtubeiLoader?: () => Promise<YoutubeiModule>;
   private readonly injectedClient?: Innertube;
 
   private innertube: Innertube | null = null;
   private liveChat: YT.LiveChat | null = null;
   private connectAbortController: AbortController | null = null;
+  private firstPollTimer: ReturnType<typeof setTimeout> | null = null;
   private stopped = false;
   private generation = 0;
   private connectionStartedAtMs = 0;
@@ -231,6 +235,7 @@ export class InnerTubeSource implements ChatSource {
   constructor(options: InnerTubeSourceOptions = {}) {
     this.backlogGraceMs = options.backlogGraceMs ?? 10_000;
     this.connectTimeoutMs = options.connectTimeoutMs ?? 20_000;
+    this.firstPollTimeoutMs = options.firstPollTimeoutMs ?? this.connectTimeoutMs;
     this.youtubeiLoader = options.youtubeiLoader;
     this.injectedClient = options.innertubeClient;
   }
@@ -334,16 +339,81 @@ export class InnerTubeSource implements ChatSource {
         return;
       }
 
+      const infoMeta = info as {
+        basic_info?: { is_live?: boolean; is_upcoming?: boolean };
+        livechat?: { is_replay?: boolean } | null;
+      };
+      if (infoMeta.livechat?.is_replay === true) {
+        throw new FatalSourceError(
+          `El video ${videoId} es una repetición (VOD replay), no un directo en vivo`,
+        );
+      }
+      if (
+        infoMeta.basic_info &&
+        infoMeta.basic_info.is_live === false &&
+        !infoMeta.basic_info.is_upcoming
+      ) {
+        throw new FatalSourceError(
+          `El video ${videoId} no está en vivo actualmente (VOD o transmisión finalizada)`,
+        );
+      }
+
       const chat = info.getLiveChat?.();
       if (!chat) {
         throw new Error(`No se encontró chat en vivo para el video ${videoId}`);
       }
+      if ((chat as { is_replay?: boolean }).is_replay === true) {
+        throw new FatalSourceError(
+          `El video ${videoId} es una repetición (VOD replay), no un directo en vivo`,
+        );
+      }
       this.liveChat = chat;
 
-      chat.on('start', () => {
+      let hasConnected = false;
+      let liveChatFilterApplied = false;
+
+      chat.on('start', (initialData?: unknown) => {
         if (this.stopped || this.generation !== currentGen) {
           return;
         }
+        this.clearFirstPollTimer();
+
+        if (!liveChatFilterApplied && typeof chat.applyFilter === 'function') {
+          liveChatFilterApplied = true;
+          const initialInfo = (initialData ?? (chat as { initial_info?: unknown }).initial_info) as
+            | {
+                header?: {
+                  view_selector?: {
+                    sub_menu_items?: Array<{ selected?: boolean; continuation?: string }>;
+                  };
+                };
+              }
+            | undefined;
+          const menuItems = initialInfo?.header?.view_selector?.sub_menu_items;
+          const liveMenuItem = Array.isArray(menuItems) ? menuItems[1] : undefined;
+          const canApplyFilter =
+            initialInfo === undefined ||
+            Boolean(
+              liveMenuItem &&
+              !liveMenuItem.selected &&
+              typeof liveMenuItem.continuation === 'string' &&
+              liveMenuItem.continuation.length > 0,
+            );
+
+          if (canApplyFilter) {
+            try {
+              chat.applyFilter('LIVE_CHAT');
+            } catch {
+              // Keep active continuation if LIVE_CHAT filter is unavailable
+            }
+          }
+        }
+
+        if (hasConnected) {
+          return;
+        }
+        hasConnected = true;
+
         callbacks.onStatus({
           state: 'connected',
           activeProvider: 'innertube',
@@ -359,6 +429,13 @@ export class InnerTubeSource implements ChatSource {
         if (this.stopped || this.generation !== currentGen || !this.ytNodes) {
           return;
         }
+
+        const moderation = this.mapActionToModeration(action, this.ytNodes);
+        if (moderation) {
+          callbacks.onModeration?.(moderation);
+          return;
+        }
+
         const event = this.mapActionToEvent(action, this.ytNodes);
         if (!event) {
           return;
@@ -377,6 +454,7 @@ export class InnerTubeSource implements ChatSource {
         if (this.stopped || this.generation !== currentGen) {
           return;
         }
+        this.clearFirstPollTimer();
         const normalized = err instanceof Error ? err : new Error(String(err));
         callbacks.onError?.(normalized);
       });
@@ -385,8 +463,34 @@ export class InnerTubeSource implements ChatSource {
         if (this.stopped || this.generation !== currentGen) {
           return;
         }
+        this.clearFirstPollTimer();
         callbacks.onError?.(new Error('La conexión de InnerTube finalizó'));
       });
+
+      if (this.firstPollTimeoutMs > 0 && Number.isFinite(this.firstPollTimeoutMs)) {
+        const timer = setTimeout(() => {
+          this.firstPollTimer = null;
+          if (this.stopped || this.generation !== currentGen || hasConnected) {
+            return;
+          }
+          if (this.liveChat === chat) {
+            this.liveChat = null;
+            try {
+              chat.removeAllListeners();
+              chat.stop();
+            } catch {
+              // Ignore teardown failures
+            }
+          }
+          callbacks.onError?.(
+            new Error(
+              `Tiempo de espera agotado esperando respuesta inicial del chat InnerTube (${this.firstPollTimeoutMs}ms)`,
+            ),
+          );
+        }, this.firstPollTimeoutMs);
+        timer.unref?.();
+        this.firstPollTimer = timer;
+      }
 
       chat.start();
     } catch (err) {
@@ -406,8 +510,16 @@ export class InnerTubeSource implements ChatSource {
     await this.stopInternal();
   }
 
+  private clearFirstPollTimer(): void {
+    if (this.firstPollTimer !== null) {
+      clearTimeout(this.firstPollTimer);
+      this.firstPollTimer = null;
+    }
+  }
+
   private async stopInternal(): Promise<void> {
     this.stopped = true;
+    this.clearFirstPollTimer();
     if (this.connectAbortController) {
       this.connectAbortController.abort();
       this.connectAbortController = null;
@@ -422,6 +534,36 @@ export class InnerTubeSource implements ChatSource {
       this.liveChat = null;
     }
     this.innertube = null;
+  }
+
+  private mapActionToModeration(
+    action: Helpers.YTNode,
+    ytNodes: typeof YTNodesType,
+  ): ChatModerationEvent | null {
+    if (ytNodes.MarkChatItemAsDeletedAction && action.is(ytNodes.MarkChatItemAsDeletedAction)) {
+      const messageId = cleanNA(action.target_item_id);
+      return messageId ? { kind: 'delete_message', messageId } : null;
+    }
+
+    if (ytNodes.RemoveChatItemAction && action.is(ytNodes.RemoveChatItemAction)) {
+      const messageId = cleanNA(action.target_item_id);
+      return messageId ? { kind: 'delete_message', messageId } : null;
+    }
+
+    if (
+      ytNodes.MarkChatItemsByAuthorAsDeletedAction &&
+      action.is(ytNodes.MarkChatItemsByAuthorAsDeletedAction)
+    ) {
+      const authorId = cleanNA(action.external_channel_id);
+      return authorId ? { kind: 'delete_author', authorId } : null;
+    }
+
+    if (ytNodes.RemoveChatItemByAuthorAction && action.is(ytNodes.RemoveChatItemByAuthorAction)) {
+      const authorId = cleanNA(action.external_channel_id);
+      return authorId ? { kind: 'delete_author', authorId } : null;
+    }
+
+    return null;
   }
 
   private mapActionToEvent(action: Helpers.YTNode, ytNodes: typeof YTNodesType): ChatEvent | null {
@@ -510,7 +652,12 @@ export class InnerTubeSource implements ChatSource {
       const msgText = extractSafeText(item.message).trim();
       const subText = extractSafeText(item.header_subtext).trim();
       const primaryText = extractSafeText(item.header_primary_text).trim();
-      const body = msgText || subText || primaryText || 'Nuevo miembro';
+      const isMilestone = Boolean(primaryText);
+      const body = isMilestone
+        ? msgText
+          ? `${primaryText}: ${msgText}`
+          : primaryText
+        : msgText || subText || 'Nuevo miembro';
       return {
         id: item.id,
         source: 'innertube',
@@ -523,6 +670,7 @@ export class InnerTubeSource implements ChatSource {
         isMember: true,
         isVerified: isVerifiedAuthor(item.author),
         text: body,
+        ...(isMilestone ? { isMilestone: true } : {}),
         publishedAt: toIsoTimestamp(item.timestamp_usec, item.timestamp),
       };
     }

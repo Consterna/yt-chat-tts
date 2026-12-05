@@ -1,4 +1,5 @@
 import type { QueuedSpeechItem } from '../shared/schemas.js';
+import { normalizeUserHandle } from './filters.js';
 
 export interface EnqueueResult {
   accepted: boolean;
@@ -94,11 +95,42 @@ export class TtsPriorityQueue {
     return { accepted: true, droppedItem };
   }
 
+  removeByMessageId(messageId: string): QueuedSpeechItem[] {
+    const targetId = messageId.trim();
+    if (!targetId) {
+      return [];
+    }
+
+    const removed: QueuedSpeechItem[] = [];
+    const filterTier = (tier: QueuedSpeechItem[]) => {
+      let writeIdx = 0;
+      for (let i = 0; i < tier.length; i += 1) {
+        const item = tier[i];
+        if (!item) {
+          continue;
+        }
+        if (item.event.id === targetId) {
+          removed.push(item);
+        } else {
+          tier[writeIdx] = item;
+          writeIdx += 1;
+        }
+      }
+      tier.length = writeIdx;
+    };
+
+    filterTier(this.superchats);
+    filterTier(this.members);
+    filterTier(this.normals);
+
+    return removed;
+  }
+
   removeByUser(authorName: string, authorId?: string): QueuedSpeechItem[] {
-    const normName = authorName.trim().toLowerCase();
+    const normName = normalizeUserHandle(authorName);
     const normId = authorId?.trim().toLowerCase();
     const matches = (item: QueuedSpeechItem): boolean => {
-      if (normName && item.event.authorName.trim().toLowerCase() === normName) {
+      if (normName && normalizeUserHandle(item.event.authorName) === normName) {
         return true;
       }
       if (normId && item.event.authorId && item.event.authorId.trim().toLowerCase() === normId) {

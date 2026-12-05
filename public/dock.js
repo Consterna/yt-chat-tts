@@ -43,6 +43,7 @@ const els = {
   chkSpeakAuthor: $('chk-speak-author'),
   chkStripUrls: $('chk-strip-urls'),
   chkIgnoreCommands: $('chk-ignore-commands'),
+  chkIgnoreOwner: $('chk-ignore-owner'),
   chkMembersOnly: $('chk-members-only'),
   chkObsEnabled: $('chk-obs-enabled'),
   queueCount: $('queue-count'),
@@ -74,6 +75,7 @@ const SETTINGS_FORM_FIELD_IDS = [
   'chk-speak-author',
   'chk-strip-urls',
   'chk-ignore-commands',
+  'chk-ignore-owner',
   'chk-members-only',
   'chk-obs-enabled',
 ];
@@ -265,12 +267,23 @@ function renderQueue(queue, isPaused) {
   }
 }
 
+function normalizeHandle(raw) {
+  return String(raw || '')
+    .trim()
+    .replace(/^@+/, '')
+    .toLowerCase();
+}
+
 function isUserBlocked(authorName, authorId) {
-  const normName = (authorName || '').trim().toLowerCase();
+  const normName = normalizeHandle(authorName);
   const normId = (authorId || '').trim().toLowerCase();
   return currentBlockedUsers.some((entry) => {
-    const normEntry = String(entry).trim().toLowerCase();
-    return normEntry && (normEntry === normName || (normId && normEntry === normId));
+    const rawEntry = String(entry).trim().toLowerCase();
+    const normEntry = normalizeHandle(entry);
+    return (
+      (normEntry && normName && normEntry === normName) ||
+      (normId && rawEntry && (rawEntry === normId || normEntry === normId))
+    );
   });
 }
 
@@ -293,14 +306,23 @@ function syncMuteButtons() {
   }
 }
 
+function addOptimisticBlockedUser(authorName, authorId) {
+  const next = [...currentBlockedUsers];
+  if (authorName && !isUserBlocked(authorName, '')) {
+    next.push(authorName);
+  }
+  if (authorId && !isUserBlocked('', authorId)) {
+    next.push(authorId);
+  }
+  currentBlockedUsers = next;
+  syncMuteButtons();
+}
+
 async function muteUser(authorName, authorId, btn) {
   setMuteButtonState(btn, true);
 
   if (sendWs({ type: 'mute_user', authorName, authorId })) {
-    if (!isUserBlocked(authorName, authorId)) {
-      currentBlockedUsers = [...currentBlockedUsers, authorName];
-      syncMuteButtons();
-    }
+    addOptimisticBlockedUser(authorName, authorId);
     showToast('info', `Usuario "${authorName}" silenciado`);
     return;
   }
@@ -317,10 +339,7 @@ async function muteUser(authorName, authorId, btn) {
       setMuteButtonState(btn, false);
       return;
     }
-    if (!isUserBlocked(authorName, authorId)) {
-      currentBlockedUsers = [...currentBlockedUsers, authorName];
-      syncMuteButtons();
-    }
+    addOptimisticBlockedUser(authorName, authorId);
     showToast('info', `Usuario "${authorName}" silenciado`);
   } catch {
     showToast('error', 'No se pudo conectar para silenciar usuario');
@@ -501,6 +520,7 @@ function applyConfigToForm(config, hasObsPassword = false) {
   setFieldIfClean(els.chkSpeakAuthor, 'checked', Boolean(config.tts.speakAuthor));
   setFieldIfClean(els.chkStripUrls, 'checked', Boolean(config.filters.stripUrls));
   setFieldIfClean(els.chkIgnoreCommands, 'checked', Boolean(config.filters.ignoreBotCommands));
+  setFieldIfClean(els.chkIgnoreOwner, 'checked', Boolean(config.filters.ignoreOwner));
   setFieldIfClean(els.chkMembersOnly, 'checked', Boolean(config.filters.readMembersOnly));
   setFieldIfClean(els.chkObsEnabled, 'checked', Boolean(config.obs.enabled));
 
@@ -679,6 +699,7 @@ els.settingsForm?.addEventListener('submit', async (event) => {
       blockedWords,
       stripUrls: Boolean(els.chkStripUrls?.checked),
       ignoreBotCommands: Boolean(els.chkIgnoreCommands?.checked),
+      ignoreOwner: Boolean(els.chkIgnoreOwner?.checked),
       readMembersOnly: Boolean(els.chkMembersOnly?.checked),
     },
     obs: obsPatch,

@@ -830,4 +830,162 @@ describe('ObsBridge epoch/seq, monitor sync, and exponential backoff', () => {
 
     await runtime.stop();
   });
+
+  it('purges queued items and stops active/synthesizing playback immediately on moderator delete/ban, and persists authorId on mute_user', async () => {
+    let sourceCb: SourceCallbacks | null = null;
+    const fakeSource: ChatSource = {
+      name: 'mock',
+      async start(_t, cb) {
+        sourceCb = cb;
+      },
+      async stop() {},
+    };
+
+    const configStore = new ConfigStore({
+      dbPath: ':memory:',
+      envDefaults: {
+        target: 'mock',
+        sourceMode: 'mock',
+        filters: { cooldownMs: 0 },
+        obs: { enabled: false },
+      },
+    });
+    const runtime = new RuntimeController({
+      configStore,
+      chatSource: new HybridChatSource({ mockFactory: () => fakeSource }),
+      ttsManager: new TtsManager({
+        edgeProvider: {
+          name: 'edge',
+          synthesize: async (req) => ({
+            buffer: Buffer.from(req.text),
+            mimeType: 'audio/mpeg',
+            provider: 'edge',
+          }),
+        },
+      }),
+      obsBridge: new ObsBridge({ clientFactory: () => new MockObsClient() }),
+    });
+    const wsEvents: WsServerMessage[] = [];
+    runtime.subscribe((m) => wsEvents.push(m));
+    await runtime.start();
+
+    // Pause, enqueue 3 messages, then resume so m1 is actively playing while m2 & m3 are queued
+    await runtime.handleClientMessage({ type: 'pause' });
+    sourceCb!.onEvent(makeChatEvent('m1', 'mensaje uno', '@TrollOne', 'UC_troll_1'));
+    sourceCb!.onEvent(makeChatEvent('m2', 'mensaje dos', '@TrollTwo', 'UC_troll_2'));
+    sourceCb!.onEvent(makeChatEvent('m3', 'mensaje limpio', '@GoodViewer', 'UC_good'));
+    await new Promise((r) => setTimeout(r, 15));
+
+    await runtime.handleClientMessage({ type: 'resume' });
+    await expect.poll(() => runtime.getSnapshot().currentSpeech?.item.event.id).toBe('m1');
+
+    // Moderator deletes queued m2 by messageId
+    sourceCb!.onModeration?.({ kind: 'delete_message', messageId: 'm2' });
+    expect(runtime.getSnapshot().queue.map((q) => q.event.id)).toEqual(['m3']);
+    expect(runtime.getSnapshot().recentMessages.find((r) => r.event.id === 'm2')).toMatchObject({
+      status: 'filtered',
+      reason: 'moderator_deleted',
+    });
+
+    // Moderator bans author UC_troll_1 while m1 is actively playing -> stops m1 immediately and advances to m3
+    sourceCb!.onModeration?.({ kind: 'delete_author', authorId: 'UC_troll_1' });
+    await expect.poll(() => runtime.getSnapshot().currentSpeech?.item.event.id).toBe('m3');
+    expect(wsEvents.some((e) => e.type === 'stop_audio')).toBe(true);
+    expect(runtime.getSnapshot().recentMessages.find((r) => r.event.id === 'm1')).toMatchObject({
+      status: 'filtered',
+      reason: 'moderator_deleted',
+    });
+
+    // mute_user persists BOTH authorName and authorId so renamed handle stays blocked
+    await runtime.handleClientMessage({
+      type: 'mute_user',
+      authorName: '@HandleUser',
+      authorId: 'UC_persist_99',
+    });
+    const blocked = runtime.getSnapshot().config.filters.blockedUsers;
+    expect(blocked).toContain('@HandleUser');
+    expect(blocked).toContain('UC_persist_99');
+
+    sourceCb!.onEvent(
+      makeChatEvent('m-renamed', 'me cambie el nombre', '@OtroNombre', 'UC_persist_99'),
+    );
+    await new Promise((r) => setTimeout(r, 15));
+    expect(
+      runtime.getSnapshot().recentMessages.find((r) => r.event.id === 'm-renamed'),
+    ).toMatchObject({
+      status: 'filtered',
+      reason: 'blocked_user',
+    });
+
+    await runtime.stop();
+  });
+
+  it('aborts in-flight TTS synthesis immediately on moderator delete_message and advances to next queued message', async () => {
+    let sourceCb: SourceCallbacks | null = null;
+    const fakeSource: ChatSource = {
+      name: 'mock',
+      async start(_t, cb) {
+        sourceCb = cb;
+      },
+      async stop() {},
+    };
+
+    const signals: AbortSignal[] = [];
+    const resolvers: Array<() => void> = [];
+    const slowEdge: TtsProvider = {
+      name: 'edge',
+      synthesize(req, opts) {
+        return new Promise((resolve, reject) => {
+          if (opts?.signal) {
+            signals.push(opts.signal);
+            opts.signal.addEventListener('abort', () => {
+              const err = new Error('Aborted');
+              err.name = 'AbortError';
+              reject(err);
+            });
+          }
+          resolvers.push(() =>
+            resolve({ buffer: Buffer.from(req.text), mimeType: 'audio/mpeg', provider: 'edge' }),
+          );
+        });
+      },
+    };
+
+    const configStore = new ConfigStore({
+      dbPath: ':memory:',
+      envDefaults: {
+        target: 'mock',
+        sourceMode: 'mock',
+        filters: { cooldownMs: 0 },
+        obs: { enabled: false },
+      },
+    });
+    const runtime = new RuntimeController({
+      configStore,
+      chatSource: new HybridChatSource({ mockFactory: () => fakeSource }),
+      ttsManager: new TtsManager({ edgeProvider: slowEdge }),
+      obsBridge: new ObsBridge({ clientFactory: () => new MockObsClient() }),
+    });
+    await runtime.start();
+
+    sourceCb!.onEvent(makeChatEvent('synth-1', 'mensaje en sintesis', '@Troll', 'UC_troll'));
+    sourceCb!.onEvent(makeChatEvent('synth-2', 'mensaje siguiente', '@Bueno', 'UC_good'));
+    await expect.poll(() => signals.length).toBe(1);
+
+    // Moderator deletes synth-1 while it is still synthesizing -> must abort synthesis and start synth-2
+    sourceCb!.onModeration?.({ kind: 'delete_message', messageId: 'synth-1' });
+    expect(signals[0]!.aborted).toBe(true);
+    expect(
+      runtime.getSnapshot().recentMessages.find((r) => r.event.id === 'synth-1'),
+    ).toMatchObject({
+      status: 'filtered',
+      reason: 'moderator_deleted',
+    });
+
+    await expect.poll(() => resolvers.length).toBe(2);
+    resolvers[1]!();
+    await expect.poll(() => runtime.getSnapshot().currentSpeech?.item.event.id).toBe('synth-2');
+
+    await runtime.stop();
+  });
 });

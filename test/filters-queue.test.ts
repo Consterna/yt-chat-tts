@@ -158,6 +158,302 @@ describe('MessageFilterPipeline', () => {
       expect(lastCode < 0xd800 || lastCode > 0xdbff).toBe(true);
     }
   });
+
+  it('normalizes leading @ in blockedUsers, supports ignoreOwner, and folds accents plus checks authorName in blockedWords', () => {
+    const pipeline = new MessageFilterPipeline();
+
+    // Default blockedUsers ('Nightbot', 'StreamElements', 'Streamlabs') must match @handles
+    expect(pipeline.evaluate(makeEvent({ authorName: '@Nightbot' }), defaultFilters)).toEqual({
+      allowed: false,
+      reason: 'blocked_user',
+    });
+    expect(pipeline.evaluate(makeEvent({ authorName: '@StreamElements' }), defaultFilters)).toEqual(
+      {
+        allowed: false,
+        reason: 'blocked_user',
+      },
+    );
+    expect(
+      pipeline.evaluate(
+        makeEvent({ authorName: 'ManualTroll' }),
+        FilterSettingsSchema.parse({ blockedUsers: ['@ManualTroll'] }),
+      ),
+    ).toEqual({
+      allowed: false,
+      reason: 'blocked_user',
+    });
+
+    // ignoreOwner filters channel owner text messages when enabled
+    const ownerOnlyOff = FilterSettingsSchema.parse({ ignoreOwner: false });
+    const ownerOnlyOn = FilterSettingsSchema.parse({ ignoreOwner: true });
+    expect(
+      pipeline.evaluate(makeEvent({ isOwner: true, text: 'Hola gente' }), ownerOnlyOff).allowed,
+    ).toBe(true);
+    expect(
+      pipeline.evaluate(makeEvent({ isOwner: true, text: 'Hola gente' }), ownerOnlyOn),
+    ).toEqual({
+      allowed: false,
+      reason: 'owner_ignored',
+    });
+
+    // Accent-insensitive blockedWords on both text and authorName
+    const badWords = FilterSettingsSchema.parse({ blockedWords: ['grosería', 'malapalabra'] });
+    expect(pipeline.evaluate(makeEvent({ text: 'QUE GROSERIA dijo' }), badWords)).toEqual({
+      allowed: false,
+      reason: 'blocked_word',
+    });
+    expect(
+      pipeline.evaluate(makeEvent({ authorName: '@SrMalaPálabra99', text: 'hola' }), badWords),
+    ).toEqual({
+      allowed: false,
+      reason: 'blocked_word',
+    });
+  });
+
+  it('strips schemeless domains without false positives and rejects messages with no alphanumeric characters', () => {
+    const pipeline = new MessageFilterPipeline();
+    const noCooldown = FilterSettingsSchema.parse({ cooldownMs: 0 });
+
+    const withDomains = pipeline.evaluate(
+      makeEvent({
+        text: 'Entren a discord.gg/abc123 y twitch.tv/user o bit.ly/free y t.me/grupo gracias',
+      }),
+      noCooldown,
+    );
+    expect(withDomains.allowed).toBe(true);
+    if (withDomains.allowed) {
+      expect(withDomains.sanitizedText).toBe('Entren a y o y gracias');
+    }
+
+    // Decimals and normal dot typos must NOT be stripped
+    const keepSafe = pipeline.evaluate(
+      makeEvent({ text: 'Vale 3.14 y $10.00 hola.como bien.gracias @canal.tv' }),
+      noCooldown,
+    );
+    expect(keepSafe.allowed).toBe(true);
+    if (keepSafe.allowed) {
+      expect(keepSafe.sanitizedText).toBe('Vale 3.14 y $10.00 hola.como bien.gracias @canal.tv');
+    }
+
+    // Punctuation-only, emoji-only, and URL-only messages must be rejected (avoiding 0.00s WAVs)
+    expect(pipeline.evaluate(makeEvent({ text: ',' }), noCooldown)).toEqual({
+      allowed: false,
+      reason: 'empty_after_sanitize',
+    });
+    expect(pipeline.evaluate(makeEvent({ text: '... !!! ???' }), noCooldown)).toEqual({
+      allowed: false,
+      reason: 'empty_after_sanitize',
+    });
+    expect(pipeline.evaluate(makeEvent({ text: '😂😂🔥💯' }), noCooldown)).toEqual({
+      allowed: false,
+      reason: 'empty_after_sanitize',
+    });
+    expect(pipeline.evaluate(makeEvent({ text: 'discord.gg/spam !!!' }), noCooldown)).toEqual({
+      allowed: false,
+      reason: 'empty_after_sanitize',
+    });
+  });
+
+  it('exempts memberships and gift_memberships from cooldownMs while enforcing cooldown on member text', () => {
+    const pipeline = new MessageFilterPipeline();
+    const first = pipeline.evaluate(
+      makeEvent({ id: 't1', isMember: true, priority: 'member' }),
+      defaultFilters,
+      10_000,
+    );
+    const secondText = pipeline.evaluate(
+      makeEvent({ id: 't2', isMember: true, priority: 'member' }),
+      defaultFilters,
+      10_500,
+    );
+    const membership = pipeline.evaluate(
+      makeEvent({ id: 'm1', kind: 'membership', priority: 'member', isMember: true }),
+      defaultFilters,
+      10_800,
+    );
+    const gift = pipeline.evaluate(
+      makeEvent({
+        id: 'g1',
+        kind: 'gift_membership',
+        priority: 'member',
+        isMember: true,
+        text: 'Regaló 5 membresías',
+      }),
+      defaultFilters,
+      11_000,
+    );
+
+    expect(first.allowed).toBe(true);
+    expect(secondText).toEqual({ allowed: false, reason: 'cooldown' });
+    expect(membership.allowed).toBe(true);
+    expect(gift.allowed).toBe(true);
+  });
+
+  it('strips @ and emojis from spoken TTS text and formats comment-less SuperChats, gift memberships, and milestones cleanly', () => {
+    // Strip leading @ and emojis from spoken TTS text (visual event keeps originals)
+    expect(
+      formatSpokenText(
+        makeEvent({ authorName: '@CarlosGamer', text: 'Hola cracks 🔥😂' }),
+        'Hola cracks 🔥😂',
+        defaultTts,
+      ),
+    ).toBe('CarlosGamer dice: Hola cracks');
+
+    // Comment-less SuperChats and SuperStickers omit dangling ": Super Chat" / ": "
+    expect(
+      formatSpokenText(
+        makeEvent({ authorName: '@Ana', kind: 'superchat', amountDisplay: '$5.00' }),
+        'Super Chat',
+        defaultTts,
+      ),
+    ).toBe('Ana donó $5.00');
+    expect(
+      formatSpokenText(
+        makeEvent({ authorName: '@Ana', kind: 'superchat', amountDisplay: '$5.00' }),
+        '🔥🔥🔥',
+        defaultTts,
+      ),
+    ).toBe('Ana donó $5.00');
+    expect(
+      formatSpokenText(
+        makeEvent({ authorName: '@Luis', kind: 'supersticker', amountDisplay: '$2.00' }),
+        'Super Sticker',
+        defaultTts,
+      ),
+    ).toBe('Luis donó $2.00');
+
+    // gift_membership uses gift template without "Nuevo miembro" and avoids duplicate author prefix
+    expect(
+      formatSpokenText(
+        makeEvent({ authorName: '@Pedro', kind: 'gift_membership' }),
+        'Regaló 5 membresías',
+        defaultTts,
+      ),
+    ).toBe('Pedro: Regaló 5 membresías');
+    expect(
+      formatSpokenText(
+        makeEvent({ authorName: '@Pedro', kind: 'gift_membership' }),
+        'Pedro regaló 5 membresías',
+        defaultTts,
+      ),
+    ).toBe('Pedro regaló 5 membresías');
+
+    // Membership milestones (gRPC with memberMonths and InnerTube without memberMonths)
+    expect(
+      formatSpokenText(
+        makeEvent({
+          authorName: '@Juan',
+          kind: 'membership',
+          isMilestone: true,
+          memberMonths: 12,
+        }),
+        'Un año aquí!',
+        defaultTts,
+      ),
+    ).toBe('Juan lleva 12 meses como miembro: Un año aquí!');
+    expect(
+      formatSpokenText(
+        makeEvent({
+          authorName: '@Juan',
+          kind: 'membership',
+          isMilestone: true,
+          memberMonths: 1,
+        }),
+        '1 mes como miembro',
+        defaultTts,
+      ),
+    ).toBe('Juan lleva 1 mes como miembro');
+    expect(
+      formatSpokenText(
+        makeEvent({
+          authorName: '@Maria',
+          kind: 'membership',
+          isMilestone: true,
+        }),
+        'Miembro desde hace 6 meses: Gracias',
+        defaultTts,
+      ),
+    ).toBe('Maria, Miembro desde hace 6 meses: Gracias');
+
+    // New membership without extra comment avoids "Nuevo miembro Sofia: Nuevo miembro"
+    expect(
+      formatSpokenText(
+        makeEvent({ authorName: '@Sofia', kind: 'membership' }),
+        'Nuevo miembro',
+        defaultTts,
+      ),
+    ).toBe('Nuevo miembro Sofia');
+  });
+
+  it('avoids Spanish/English dot-typo false positives in URL_REGEX and cleans punctuation-only/prefixed spoken templates', () => {
+    const pipeline = new MessageFilterPipeline();
+    const noCooldown = FilterSettingsSchema.parse({ cooldownMs: 0 });
+
+    // Spanish/English sentences missing a space after '.' must NOT be stripped as URLs
+    const spanishTypos = pipeline.evaluate(
+      makeEvent({
+        text: 'hola.es cierto buenas.me saludas hola.de donde mira.ve alla jaja.chat no.co will.be go.to',
+      }),
+      noCooldown,
+    );
+    expect(spanishTypos).toEqual({
+      allowed: true,
+      sanitizedText:
+        'hola.es cierto buenas.me saludas hola.de donde mira.ve alla jaja.chat no.co will.be go.to',
+    });
+
+    const singleTypo = pipeline.evaluate(makeEvent({ text: 'hola.es' }), noCooldown);
+    expect(singleTypo).toEqual({ allowed: true, sanitizedText: 'hola.es' });
+
+    // Real compound ccTLDs and path-bearing shorteners/ccTLDs MUST still be stripped
+    const realUrls = pipeline.evaluate(
+      makeEvent({
+        text: 'mira mercadolibre.com.co bbc.co.uk/news youtu.be/dQw4w9WgXcQ elpais.es/nota ejemplo.com listo',
+      }),
+      noCooldown,
+    );
+    expect(realUrls).toEqual({ allowed: true, sanitizedText: 'mira listo' });
+
+    // Punctuation/emoji-only SuperChat, Milestone, and trailing colon on InnerTube milestone
+    expect(
+      formatSpokenText(
+        makeEvent({ authorName: '@Ana', kind: 'superchat', amountDisplay: '$5.00' }),
+        '🔥!!!',
+        defaultTts,
+      ),
+    ).toBe('Ana donó $5.00');
+    expect(
+      formatSpokenText(
+        makeEvent({
+          authorName: '@Juan',
+          kind: 'membership',
+          isMilestone: true,
+          memberMonths: 12,
+        }),
+        '🔥!!!',
+        defaultTts,
+      ),
+    ).toBe('Juan lleva 12 meses como miembro');
+    expect(
+      formatSpokenText(
+        makeEvent({ authorName: '@Maria', kind: 'membership', isMilestone: true }),
+        'Miembro desde hace 6 meses: 🎉🔥',
+        defaultTts,
+      ),
+    ).toBe('Maria, Miembro desde hace 6 meses');
+
+    // gift_membership starting with @authorName avoids duplicate author and spoken @
+    expect(
+      formatSpokenText(
+        makeEvent({ authorName: '@Pedro', kind: 'gift_membership' }),
+        '@Pedro regaló 5 membresías',
+        defaultTts,
+      ),
+    ).toBe('Pedro regaló 5 membresías');
+
+    // Punctuation-only text returns empty string (protects speakTestMessage from 0.00s WAVs)
+    expect(formatSpokenText(makeEvent({ authorName: 'Prueba' }), '!!!', defaultTts)).toBe('');
+  });
 });
 
 describe('TtsPriorityQueue', () => {
@@ -234,5 +530,20 @@ describe('TtsPriorityQueue', () => {
     expect(dropped.map((x) => x.id)).toEqual(['n1', 'n2']);
     expect(q.size).toBe(2);
     expect(q.toArray().map((x) => x.id)).toEqual(['sc1', 'm1']);
+  });
+
+  it('removes exact message by ID via removeByMessageId and matches @handle variants in removeByUser', () => {
+    const q = new TtsPriorityQueue(10);
+    q.enqueue(item('n1', 'normal', '@Alice', 'UC_a'));
+    q.enqueue(item('m1', 'member', 'Bob', 'UC_b'));
+    q.enqueue(item('sc1', 'superchat', '@Carol', 'UC_c'));
+
+    const removedById = q.removeByMessageId('m1');
+    expect(removedById.map((x) => x.id)).toEqual(['m1']);
+    expect(q.toArray().map((x) => x.id)).toEqual(['sc1', 'n1']);
+
+    const removedHandle = q.removeByUser('Alice');
+    expect(removedHandle.map((x) => x.id)).toEqual(['n1']);
+    expect(q.toArray().map((x) => x.id)).toEqual(['sc1']);
   });
 });
