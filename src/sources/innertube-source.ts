@@ -77,6 +77,26 @@ export function extractSafeText(textNode: unknown): string {
   return '';
 }
 
+function hasAuthorBadgeIcon(author: Misc.Author | undefined, iconType: string): boolean {
+  if (!author || !Array.isArray(author.badges)) {
+    return false;
+  }
+  for (const badge of author.badges) {
+    if (badge && (badge as { icon_type?: string }).icon_type === iconType) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isOwnerAuthor(author: Misc.Author | undefined): boolean {
+  return Boolean(author?.is_creator) || hasAuthorBadgeIcon(author, 'OWNER');
+}
+
+function isVerifiedAuthor(author: Misc.Author | undefined): boolean {
+  return Boolean(author?.is_verified) || hasAuthorBadgeIcon(author, 'VERIFIED');
+}
+
 function isMemberAuthor(author: Misc.Author | undefined): boolean {
   if (!author) {
     return false;
@@ -422,7 +442,7 @@ export class InnerTubeSource implements ChatSource {
       if (!text) {
         return null;
       }
-      const isOwner = Boolean(item.author?.is_creator);
+      const isOwner = isOwnerAuthor(item.author);
       const isModerator = Boolean(item.author?.is_moderator);
       const isMember = isMemberAuthor(item.author);
       return {
@@ -435,14 +455,14 @@ export class InnerTubeSource implements ChatSource {
         isOwner,
         isModerator,
         isMember,
-        isVerified: Boolean(item.author?.is_verified),
+        isVerified: isVerifiedAuthor(item.author),
         text,
         publishedAt: toIsoTimestamp(item.timestamp_usec, item.timestamp),
       };
     }
 
     if (item.is(ytNodes.LiveChatPaidMessage)) {
-      const isOwner = Boolean(item.author?.is_creator);
+      const isOwner = isOwnerAuthor(item.author);
       const isModerator = Boolean(item.author?.is_moderator);
       const isMember = isMemberAuthor(item.author);
       const text = extractSafeText(item.message).trim() || 'Super Chat';
@@ -457,7 +477,7 @@ export class InnerTubeSource implements ChatSource {
         isOwner,
         isModerator,
         isMember,
-        isVerified: Boolean(item.author?.is_verified),
+        isVerified: isVerifiedAuthor(item.author),
         text,
         amountDisplay,
         publishedAt: toIsoTimestamp(item.timestamp_usec, item.timestamp),
@@ -465,7 +485,7 @@ export class InnerTubeSource implements ChatSource {
     }
 
     if (item.is(ytNodes.LiveChatPaidSticker)) {
-      const isOwner = Boolean(item.author?.is_creator);
+      const isOwner = isOwnerAuthor(item.author);
       const isModerator = Boolean(item.author?.is_moderator);
       const isMember = isMemberAuthor(item.author);
       const amountDisplay = cleanNA(item.purchase_amount) || undefined;
@@ -479,7 +499,7 @@ export class InnerTubeSource implements ChatSource {
         isOwner,
         isModerator,
         isMember,
-        isVerified: Boolean(item.author?.is_verified),
+        isVerified: isVerifiedAuthor(item.author),
         text: cleanNA(item.sticker_accessibility_label, 'Super Sticker'),
         amountDisplay,
         publishedAt: toIsoTimestamp(item.timestamp_usec, item.timestamp),
@@ -498,10 +518,10 @@ export class InnerTubeSource implements ChatSource {
         priority: 'member',
         authorId: item.author?.id ?? '',
         authorName: cleanNA(item.author?.name, 'Miembro'),
-        isOwner: Boolean(item.author?.is_creator),
+        isOwner: isOwnerAuthor(item.author),
         isModerator: Boolean(item.author?.is_moderator),
         isMember: true,
-        isVerified: Boolean(item.author?.is_verified),
+        isVerified: isVerifiedAuthor(item.author),
         text: body,
         publishedAt: toIsoTimestamp(item.timestamp_usec, item.timestamp),
       };

@@ -19,7 +19,12 @@ local registered_hotkeys = {}
 
 local function ensure_signal_source()
   if signal_source ~= nil then
-    return signal_source
+    if obs.obs_source_removed(signal_source) then
+      obs.obs_source_release(signal_source)
+      signal_source = nil
+    else
+      return signal_source
+    end
   end
 
   local source = obs.obs_get_source_by_name(signal_source_name)

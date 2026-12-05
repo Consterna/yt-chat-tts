@@ -70,8 +70,8 @@ const FilterSettingsShape = {
   maxEmojiCount: z.number().int().min(0).max(50),
   maxCapsRatio: z.number().min(0.1).max(1),
   minCapsLength: z.number().int().min(4).max(100),
-  blockedUsers: z.array(z.string().min(1)),
-  blockedWords: z.array(z.string().min(1)),
+  blockedUsers: z.array(z.string().trim().min(1)),
+  blockedWords: z.array(z.string().trim().min(1)),
   cooldownMs: z.number().int().min(0).max(120_000),
   ignoreBotCommands: z.boolean(),
   readMembersOnly: z.boolean(),
@@ -350,10 +350,18 @@ export function parseCliArgs(argv: string[], env: NodeJS.ProcessEnv = process.en
       if (nextVal === undefined || nextVal.startsWith('--')) {
         throw new Error('Flag --target requires a value');
       }
-      target = nextVal;
+      const trimmedTarget = nextVal.trim();
+      if (!trimmedTarget) {
+        throw new Error('Flag --target requires a non-empty value');
+      }
+      target = trimmedTarget;
       i += 1;
     } else if (arg.startsWith('--target=')) {
-      target = arg.slice('--target='.length);
+      const trimmedTarget = arg.slice('--target='.length).trim();
+      if (!trimmedTarget) {
+        throw new Error('Flag --target requires a non-empty value');
+      }
+      target = trimmedTarget;
     }
   }
 

@@ -100,7 +100,9 @@ export class RuntimeController {
       this.playerCount = next;
       this.broadcast({ type: 'player_status', payload: { playerCount: this.playerCount } });
     }
-    if (this.playerCount > 0 && this.currentSpeech && this.watchdogTimer === null) {
+    if (this.playerCount === 0) {
+      this.clearWatchdog();
+    } else if (this.currentSpeech && this.watchdogTimer === null) {
       this.armWatchdog(this.currentSpeech.item.id);
     }
   }
@@ -210,7 +212,9 @@ export class RuntimeController {
 
     if (plan.obsChanged) {
       const obsEpoch = plan.obsEpoch;
-      await this.obsBridge.stop().catch(() => undefined);
+      if (!this.stopped && obsEpoch === this.obsDesiredEpoch) {
+        await this.obsBridge.stop().catch(() => undefined);
+      }
       sideEffects.push(
         this.runWithObsMutex(async () => {
           if (this.stopped || obsEpoch !== this.obsDesiredEpoch) {
@@ -233,7 +237,9 @@ export class RuntimeController {
 
     if (plan.sourceChanged) {
       const sourceEpoch = plan.sourceEpoch;
-      await this.chatSource.stop().catch(() => undefined);
+      if (!this.stopped && sourceEpoch === this.sourceDesiredEpoch) {
+        await this.chatSource.stop().catch(() => undefined);
+      }
       sideEffects.push(
         this.runWithSourceMutex(async () => {
           if (this.stopped || sourceEpoch !== this.sourceDesiredEpoch) {
@@ -274,7 +280,20 @@ export class RuntimeController {
     const prev = this.config;
     const next = this.configStore.updateConfig(patch);
     this.config = next;
-    this.queue.setMaxSize(next.tts.maxQueueSize);
+    const droppedByResize = this.queue.setMaxSize(next.tts.maxQueueSize);
+    for (const dropped of droppedByResize) {
+      this.recordAndBroadcastMessage({
+        event: dropped.event,
+        status: 'dropped',
+        reason: 'queue_overflow',
+      });
+    }
+    if (droppedByResize.length > 0) {
+      this.broadcast({
+        type: 'queue_update',
+        payload: { queue: this.queue.toArray(), isPaused: this.isPaused },
+      });
+    }
 
     const obsChanged =
       prev.obs.enabled !== next.obs.enabled ||
@@ -479,6 +498,20 @@ export class RuntimeController {
         const updatedBlocked = [...this.config.filters.blockedUsers, trimmedName];
         this.applyConfigPatchUnlocked({ filters: { blockedUsers: updatedBlocked } });
       }
+      const lateRemoved = this.queue.removeByUser(trimmedName, authorId);
+      if (lateRemoved.length > 0) {
+        for (const item of lateRemoved) {
+          this.recordAndBroadcastMessage({
+            event: item.event,
+            status: 'filtered',
+            reason: 'blocked_user',
+          });
+        }
+        this.broadcast({
+          type: 'queue_update',
+          payload: { queue: this.queue.toArray(), isPaused: this.isPaused },
+        });
+      }
     });
   }
 
@@ -549,14 +582,7 @@ export class RuntimeController {
   }
 
   private async setStreamAudio(enabled: boolean): Promise<void> {
-    const canProceed = await this.runWithConfigMutex(async () => {
-      if (this.stopped) {
-        return false;
-      }
-      this.config = this.configStore.updateConfig({ obs: { streamAudioEnabled: enabled } });
-      return true;
-    });
-    if (!canProceed || this.stopped) {
+    if (this.stopped) {
       return;
     }
 
@@ -565,11 +591,22 @@ export class RuntimeController {
         return;
       }
       const applied = await this.obsBridge.setStreamAudioEnabled(enabled);
+      const actualStreamAudio = this.obsBridge.isStreamAudioEnabled();
+      await this.runWithConfigMutex(async () => {
+        if (this.stopped) {
+          return;
+        }
+        if (this.config.obs.streamAudioEnabled !== actualStreamAudio) {
+          this.config = this.configStore.updateConfig({
+            obs: { streamAudioEnabled: actualStreamAudio },
+          });
+        }
+      });
       this.broadcast({
         type: 'obs_status',
         payload: {
           connected: this.obsBridge.isConnected(),
-          streamAudio: this.obsBridge.isStreamAudioEnabled(),
+          streamAudio: actualStreamAudio,
         },
       });
       if (applied || !this.obsBridge.isConnected()) {
@@ -577,7 +614,7 @@ export class RuntimeController {
           type: 'toast',
           payload: {
             level: 'info',
-            message: enabled
+            message: actualStreamAudio
               ? 'Audio de TTS habilitado también en el directo (OBS Monitor & Output)'
               : 'Audio de TTS privado solo en audífonos (OBS Monitor Only)',
           },
@@ -710,19 +747,38 @@ export class RuntimeController {
   }
 
   private clearQueue(): void {
+    const clearedQueued = this.queue.toArray();
     this.queue.clear();
+    for (const item of clearedQueued) {
+      this.recordAndBroadcastMessage({
+        event: item.event,
+        status: 'dropped',
+        reason: 'queue_cleared',
+      });
+    }
     if (this.synthesizingItem) {
+      const aborted = this.synthesizingItem;
       this.playbackEpoch += 1;
       this.synthesizingAbort?.abort();
       this.synthesizingAbort = null;
       this.synthesizingItem = null;
+      this.recordAndBroadcastMessage({
+        event: aborted.event,
+        status: 'dropped',
+        reason: 'queue_cleared',
+      });
     }
     if (this.currentSpeech) {
       this.clearWatchdog();
-      const currentId = this.currentSpeech.item.id;
+      const clearedSpeech = this.currentSpeech;
       this.currentSpeech = null;
       this.ttsManager.setPinnedAudio(null);
-      this.broadcast({ type: 'stop_audio', payload: { itemId: currentId } });
+      this.recordAndBroadcastMessage({
+        event: clearedSpeech.item.event,
+        status: 'dropped',
+        reason: 'queue_cleared',
+      });
+      this.broadcast({ type: 'stop_audio', payload: { itemId: clearedSpeech.item.id } });
     }
     this.broadcast({
       type: 'queue_update',
@@ -740,6 +796,11 @@ export class RuntimeController {
     this.ttsManager.setPinnedAudio(null);
 
     if (hadError) {
+      this.recordAndBroadcastMessage({
+        event: completed.item.event,
+        status: 'error',
+        reason: reason ?? 'playback_error',
+      });
       this.broadcast({
         type: 'toast',
         payload: {
@@ -857,6 +918,7 @@ export class RuntimeController {
     this.watchdogTimer = setTimeout(() => {
       this.watchdogTimer = null;
       if (this.currentSpeech?.item.id === itemId) {
+        this.broadcast({ type: 'stop_audio', payload: { itemId } });
         this.completePlayback(itemId, true, 'tiempo límite de reproducción alcanzado');
       }
     }, this.playbackWatchdogMs);

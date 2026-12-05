@@ -81,6 +81,11 @@ export class EdgeTtsProvider implements TtsProvider {
     }
 
     const CommunicateCtor = this.communicateClass ?? (await getCommunicateClass());
+    if (options?.signal?.aborted) {
+      const abortErr = new Error('Operación de síntesis TTS abortada');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
     const communicate = new CommunicateCtor(request.text, {
       voice: request.voice,
       rate: request.rate,

@@ -36,7 +36,11 @@ export function isMainModule(): boolean {
 
 export async function main(): Promise<void> {
   loadDotEnvIfPresent();
-  const cli = parseCliArgs(process.argv.slice(2), process.env);
+  const rawArgs = process.argv.slice(2);
+  const cli = parseCliArgs(rawArgs, process.env);
+  const hasExplicitTargetFlag = rawArgs.some(
+    (arg) => arg === '--target' || arg.startsWith('--target='),
+  );
   const envDefaults = resolveEnvDefaults(process.env);
   const dataDir = path.resolve(process.cwd(), envDefaults.dataDir);
   const dbPath = cli.mockChat ? ':memory:' : path.join(dataDir, 'yt-chat-tts.sqlite');
@@ -51,7 +55,9 @@ export async function main(): Promise<void> {
   });
 
   if (cli.target && !cli.mockChat) {
-    configStore.updateConfig({ target: cli.target });
+    if (hasExplicitTargetFlag || !configStore.getConfig().target) {
+      configStore.updateConfig({ target: cli.target });
+    }
   }
   if (cli.mockChat) {
     configStore.updateConfig({ sourceMode: 'mock' });
@@ -93,7 +99,19 @@ export async function main(): Promise<void> {
       return;
     }
     shuttingDown = true;
-    await Promise.allSettled([server.close(), runtime.stop(), runtimeStartPromise]);
+    let closeTimeout: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      server.close().catch(() => undefined),
+      new Promise<void>((resolve) => {
+        closeTimeout = setTimeout(resolve, 3_000);
+        closeTimeout.unref?.();
+      }),
+    ]);
+    if (closeTimeout !== undefined) {
+      clearTimeout(closeTimeout);
+    }
+    await runtime.stop().catch(() => undefined);
+    await runtimeStartPromise;
     process.exit(0);
   };
 

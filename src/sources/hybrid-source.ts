@@ -85,12 +85,16 @@ export class HybridChatSource {
     if (myStartEpoch !== this.startEpoch) {
       return;
     }
+    const prevTarget = this.currentTarget;
     this.stopped = false;
     this.currentTarget = target.trim();
     this.currentMode = mode;
     this.callbacks = callbacks;
     this.consecutiveFailures = 0;
     this.lastResolvedVideoId = null;
+    if (mode === 'mock' || (prevTarget && prevTarget !== this.currentTarget)) {
+      this.seenIds.clear();
+    }
     this.status = {
       ...this.status,
       target: this.currentTarget,
@@ -263,6 +267,10 @@ export class HybridChatSource {
             this.healthyResetTimer = timer;
           } else {
             this.clearHealthyResetTimer();
+            if (nextStatus.state === 'disconnected') {
+              this.clearReconnectTimer();
+              this.clearInnertubeRecoveryTimer();
+            }
           }
 
           this.publishStatus({

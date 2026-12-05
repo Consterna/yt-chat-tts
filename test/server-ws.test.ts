@@ -294,6 +294,13 @@ describe('Server + Runtime + OBS integration', () => {
       });
       expect(invalidObsUrlRes.statusCode).toBe(400);
 
+      const whitespaceBlockedRes = await h.app.inject({
+        method: 'PATCH',
+        url: '/api/config',
+        payload: { filters: { blockedUsers: ['   '] } },
+      });
+      expect(whitespaceBlockedRes.statusCode).toBe(400);
+
       h.emitChat('spam message from troll', 'c-troll-1', 'TrollUser', 'UC_troll');
       const muteRes = await h.app.inject({
         method: 'POST',
@@ -402,6 +409,48 @@ describe('Server + Runtime + OBS integration', () => {
       playerWs?.close();
       rawSocket?.destroy();
       await h.app.close();
+      await h.runtime.stop();
+    }
+  });
+
+  it('closes server promptly even with unresponsive raw WebSocket clients open', async () => {
+    const h = await createHarness({ heartbeatIntervalMs: 30_000 });
+    const address = await h.app.listen({ port: 0, host: '127.0.0.1' });
+    const port = Number(new URL(address).port);
+
+    let rawSocket: net.Socket | null = null;
+    try {
+      rawSocket = await new Promise<net.Socket>((resolve, reject) => {
+        const sock = net.createConnection({ port, host: '127.0.0.1' }, () => {
+          sock.write(
+            'GET /ws?role=player HTTP/1.1\r\n' +
+              'Host: 127.0.0.1\r\n' +
+              'Upgrade: websocket\r\n' +
+              'Connection: Upgrade\r\n' +
+              'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n' +
+              'Sec-WebSocket-Version: 13\r\n\r\n',
+          );
+        });
+        sock.once('data', (chunk) => {
+          if (chunk.toString('utf8').includes('101 Switching Protocols')) {
+            resolve(sock);
+          } else {
+            reject(new Error('Raw WS handshake failed'));
+          }
+        });
+        sock.once('error', reject);
+      });
+
+      await expect.poll(() => h.runtime.getPlayerCount()).toBe(1);
+
+      const closeOutcome = await Promise.race([
+        h.app.close().then(() => 'closed'),
+        new Promise<string>((r) => setTimeout(() => r('stalled'), 1_500)),
+      ]);
+      expect(closeOutcome).toBe('closed');
+      expect(h.runtime.getPlayerCount()).toBe(0);
+    } finally {
+      rawSocket?.destroy();
       await h.runtime.stop();
     }
   });

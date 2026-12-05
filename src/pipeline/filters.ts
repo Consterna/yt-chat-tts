@@ -86,6 +86,12 @@ export class MessageFilterPipeline {
 
     if (sanitized.length > filters.maxLength) {
       sanitized = sanitized.slice(0, filters.maxLength).trimEnd();
+      if (sanitized.length > 0) {
+        const lastCode = sanitized.charCodeAt(sanitized.length - 1);
+        if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+          sanitized = sanitized.slice(0, -1).trimEnd();
+        }
+      }
     }
 
     if (!sanitized && event.kind === 'text') {

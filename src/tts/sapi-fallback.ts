@@ -79,6 +79,7 @@ function Resolve-Voice($voice) {
 
 $currentVoice = $null
 
+try {
 while ($true) {
     $line = [Console]::In.ReadLine()
     if ($null -eq $line) { break }
@@ -119,6 +120,9 @@ while ($true) {
         $resp = @{ id = $id; ok = $false; error = $err }
         [Console]::Out.WriteLine(($resp | ConvertTo-Json -Compress))
     }
+}
+} finally {
+    $synth.Dispose()
 }
 `;
 
@@ -176,13 +180,56 @@ export class SapiFallbackProvider implements TtsProvider {
     this.spawnFn = options.spawnFn;
   }
 
-  private async runWithMutex<T>(action: () => Promise<T>): Promise<T> {
+  private async runWithMutex<T>(action: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     const previous = this.mutexChain;
     let release: () => void = () => {};
     this.mutexChain = new Promise<void>((resolve) => {
       release = resolve;
     });
-    await previous.catch(() => undefined);
+
+    if (signal) {
+      if (signal.aborted) {
+        previous.then(release, release);
+        const abortErr = new Error('Operación de síntesis TTS abortada');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const onAbort = () => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          previous.then(release, release);
+          const abortErr = new Error('Operación de síntesis TTS abortada');
+          abortErr.name = 'AbortError';
+          reject(abortErr);
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        previous.then(
+          () => {
+            if (settled) {
+              return;
+            }
+            settled = true;
+            signal.removeEventListener('abort', onAbort);
+            resolve();
+          },
+          () => {
+            if (settled) {
+              return;
+            }
+            settled = true;
+            signal.removeEventListener('abort', onAbort);
+            resolve();
+          },
+        );
+      });
+    } else {
+      await previous.catch(() => undefined);
+    }
+
     try {
       return await action();
     } finally {
@@ -223,7 +270,7 @@ export class SapiFallbackProvider implements TtsProvider {
       }
 
       return this.synthesizeWithWorker(request, options);
-    });
+    }, options?.signal);
   }
 
   private async synthesizeWithExecFn(
@@ -268,7 +315,7 @@ export class SapiFallbackProvider implements TtsProvider {
         provider: 'sapi',
       };
     } finally {
-      await fs.rm(tempFile, { force: true }).catch(() => undefined);
+      await fs.rm(tempFile, { force: true, maxRetries: 10, retryDelay: 40 }).catch(() => undefined);
     }
   }
 
@@ -300,7 +347,6 @@ export class SapiFallbackProvider implements TtsProvider {
 
           if (options?.signal?.aborted) {
             cleanup();
-            this.discardWorker();
             const abortErr = new Error('Operación de síntesis TTS abortada');
             abortErr.name = 'AbortError';
             return reject(abortErr);
@@ -385,7 +431,7 @@ export class SapiFallbackProvider implements TtsProvider {
         provider: 'sapi',
       };
     } finally {
-      await fs.rm(tempFile, { force: true }).catch(() => undefined);
+      await fs.rm(tempFile, { force: true, maxRetries: 10, retryDelay: 40 }).catch(() => undefined);
     }
   }
 

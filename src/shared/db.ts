@@ -4,10 +4,80 @@ import { DatabaseSync } from 'node:sqlite';
 import {
   AppConfigSchema,
   ConfigPatchSchema,
+  FilterSettingsSchema,
+  ObsSettingsSchema,
+  SourceModeSchema,
+  TtsSettingsSchema,
   type AppConfig,
   type ConfigPatch,
   type DeepPartial,
 } from './schemas.js';
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function recoverStoredConfig(raw: unknown): AppConfig {
+  const defaults = AppConfigSchema.parse({});
+  if (!isPlainRecord(raw)) {
+    return defaults;
+  }
+
+  const target = typeof raw.target === 'string' ? raw.target : defaults.target;
+  const sourceModeParsed = SourceModeSchema.safeParse(raw.sourceMode);
+  const sourceMode = sourceModeParsed.success ? sourceModeParsed.data : defaults.sourceMode;
+
+  const recoverSection = <T extends Record<string, unknown>>(
+    sectionRaw: unknown,
+    schema: { safeParse: (v: unknown) => { success: boolean; data?: T } },
+    sectionDefaults: T,
+    preprocess?: (obj: Record<string, unknown>) => Record<string, unknown>,
+  ): T => {
+    if (!isPlainRecord(sectionRaw)) {
+      return sectionDefaults;
+    }
+    const candidate = preprocess ? preprocess(sectionRaw) : sectionRaw;
+    const full = schema.safeParse(candidate);
+    if (full.success && full.data) {
+      return full.data;
+    }
+    const merged: Record<string, unknown> = { ...sectionDefaults };
+    for (const key of Object.keys(sectionDefaults)) {
+      if (key in candidate) {
+        const probe = schema.safeParse({ ...sectionDefaults, [key]: candidate[key] });
+        if (probe.success && probe.data) {
+          merged[key] = probe.data[key];
+        }
+      }
+    }
+    const finalParsed = schema.safeParse(merged);
+    return finalParsed.success && finalParsed.data ? finalParsed.data : sectionDefaults;
+  };
+
+  const sanitizeStringArray = (val: unknown): unknown => {
+    if (!Array.isArray(val)) {
+      return val;
+    }
+    return val
+      .filter((entry): entry is string => typeof entry === 'string')
+      .map((entry) => entry.trim())
+      .filter((entry) => entry.length > 0);
+  };
+
+  const tts = recoverSection(raw.tts, TtsSettingsSchema, defaults.tts);
+  const filters = recoverSection(raw.filters, FilterSettingsSchema, defaults.filters, (obj) => ({
+    ...obj,
+    ...(Array.isArray(obj.blockedUsers)
+      ? { blockedUsers: sanitizeStringArray(obj.blockedUsers) }
+      : {}),
+    ...(Array.isArray(obj.blockedWords)
+      ? { blockedWords: sanitizeStringArray(obj.blockedWords) }
+      : {}),
+  }));
+  const obs = recoverSection(raw.obs, ObsSettingsSchema, defaults.obs);
+
+  return { target, sourceMode, tts, filters, obs };
+}
 
 function omitUndefined<T extends Record<string, unknown>>(obj: T | undefined): Partial<T> {
   if (!obj) {
@@ -66,7 +136,7 @@ export class ConfigStore {
       return AppConfigSchema.parse({});
     }
     const parsed = AppConfigSchema.safeParse(raw);
-    return parsed.success ? parsed.data : AppConfigSchema.parse({});
+    return parsed.success ? parsed.data : recoverStoredConfig(raw);
   }
 
   updateConfig(patch: ConfigPatch): AppConfig {

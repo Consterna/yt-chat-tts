@@ -142,6 +142,22 @@ describe('MessageFilterPipeline', () => {
       expect(res.sanitizedText).toBe('© ® ™ 1 # * 👨‍👩‍👧‍👦 👍🏽 🇨🇴 extra');
     }
   });
+
+  it('does not leave a dangling UTF-16 high surrogate when maxLength cuts across an emoji', () => {
+    const pipeline = new MessageFilterPipeline();
+    // 19 ASCII chars + 2-code-unit emoji '😀' => length 21; maxLength=20 would bisect surrogate pair
+    const res = pipeline.evaluate(
+      makeEvent({ text: '1234567890123456789😀' }),
+      FilterSettingsSchema.parse({ maxLength: 20, maxEmojiCount: 5 }),
+      1_000,
+    );
+    expect(res.allowed).toBe(true);
+    if (res.allowed) {
+      expect(res.sanitizedText).toBe('1234567890123456789');
+      const lastCode = res.sanitizedText.charCodeAt(res.sanitizedText.length - 1);
+      expect(lastCode < 0xd800 || lastCode > 0xdbff).toBe(true);
+    }
+  });
 });
 
 describe('TtsPriorityQueue', () => {
@@ -205,5 +221,18 @@ describe('TtsPriorityQueue', () => {
     const removedById = q.removeByUser('unknown', 'UC_b');
     expect(removedById.map((x) => x.id)).toEqual(['n2']);
     expect(q.toArray().map((x) => x.id)).toEqual(['n0']);
+  });
+
+  it('trims excess lowest-priority items immediately when setMaxSize shrinks the cap', () => {
+    const q = new TtsPriorityQueue(10);
+    q.enqueue(item('n1', 'normal'));
+    q.enqueue(item('n2', 'normal'));
+    q.enqueue(item('m1', 'member'));
+    q.enqueue(item('sc1', 'superchat'));
+
+    const dropped = q.setMaxSize(2);
+    expect(dropped.map((x) => x.id)).toEqual(['n1', 'n2']);
+    expect(q.size).toBe(2);
+    expect(q.toArray().map((x) => x.id)).toEqual(['sc1', 'm1']);
   });
 });

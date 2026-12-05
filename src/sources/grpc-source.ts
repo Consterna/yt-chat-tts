@@ -189,6 +189,7 @@ export class GrpcOfficialSource implements ChatSource {
   private fetchAbortController: AbortController | null = null;
   private stopped = false;
   private generation = 0;
+  private lastLiveChatId: string | null = null;
   private nextPageToken: string | undefined;
   private quotaUnitsUsed = 0;
 
@@ -269,18 +270,32 @@ export class GrpcOfficialSource implements ChatSource {
       return;
     }
 
-    const client = this.clientFactory
-      ? await this.clientFactory(this.endpoint)
-      : await createDefaultClient(this.endpoint, this.protoPath);
-    if (this.stopped || this.generation !== currentGen) {
-      client.close();
-      return;
-    }
-    this.client = client;
+    let client: GrpcChatClient;
+    let grpc: typeof grpcType;
+    try {
+      client = this.clientFactory
+        ? await this.clientFactory(this.endpoint)
+        : await createDefaultClient(this.endpoint, this.protoPath);
+      if (this.stopped || this.generation !== currentGen) {
+        client.close();
+        return;
+      }
+      this.client = client;
 
-    const grpc = await loadGrpc();
-    if (this.stopped || this.generation !== currentGen) {
-      return;
+      grpc = await loadGrpc();
+      if (this.stopped || this.generation !== currentGen) {
+        return;
+      }
+    } catch (err) {
+      if (this.stopped || this.generation !== currentGen) {
+        return;
+      }
+      throw err;
+    }
+
+    if (this.lastLiveChatId !== liveChatId) {
+      this.lastLiveChatId = liveChatId;
+      this.nextPageToken = undefined;
     }
 
     const metadata = new grpc.Metadata();
@@ -310,6 +325,7 @@ export class GrpcOfficialSource implements ChatSource {
     });
 
     let hasConnected = false;
+    let endedOffline = false;
     const markConnected = () => {
       if (hasConnected || this.stopped || this.generation !== currentGen) {
         return;
@@ -364,6 +380,7 @@ export class GrpcOfficialSource implements ChatSource {
       }
 
       if (response.offline_at) {
+        endedOffline = true;
         callbacks.onStatus({
           state: 'disconnected',
           activeProvider: 'grpc',
@@ -373,11 +390,12 @@ export class GrpcOfficialSource implements ChatSource {
           reconnectAttempts: 0,
           quotaUnitsUsed: this.quotaUnitsUsed,
         });
+        void this.stopInternal();
       }
     });
 
     stream.on('error', (err: Error) => {
-      if (this.stopped || this.generation !== currentGen) {
+      if (this.stopped || this.generation !== currentGen || endedOffline) {
         return;
       }
 
@@ -397,7 +415,7 @@ export class GrpcOfficialSource implements ChatSource {
     });
 
     stream.on('end', () => {
-      if (this.stopped || this.generation !== currentGen) {
+      if (this.stopped || this.generation !== currentGen || endedOffline) {
         return;
       }
       callbacks.onError?.(new Error('El stream gRPC oficial terminó inesperadamente'));
@@ -416,13 +434,16 @@ export class GrpcOfficialSource implements ChatSource {
       this.fetchAbortController = null;
     }
     if (this.stream) {
+      const staleStream = this.stream;
+      this.stream = null;
       try {
-        this.stream.removeAllListeners();
-        this.stream.cancel();
+        staleStream.removeAllListeners();
+        // Keep a no-op error listener so async CANCELLED errors emitted by @grpc/grpc-js on cancel() never crash Node.js.
+        staleStream.on('error', () => undefined);
+        staleStream.cancel();
       } catch {
         // Ignore teardown failures
       }
-      this.stream = null;
     }
     if (this.client) {
       try {
@@ -458,11 +479,9 @@ export class GrpcOfficialSource implements ChatSource {
         ? setTimeout(() => reqAbort.abort(), this.fetchTimeoutMs)
         : undefined;
 
-    let res: Response;
-    try {
-      const fetchPromise = this.fetchFn(url, { signal: reqAbort.signal });
-      fetchPromise.catch(() => undefined);
-      res = await new Promise<Response>((resolve, reject) => {
+    const raceWithAbort = <T>(promise: Promise<T>): Promise<T> => {
+      promise.catch(() => undefined);
+      return new Promise<T>((resolve, reject) => {
         let settled = false;
         const onAbort = () => {
           if (settled) {
@@ -476,7 +495,7 @@ export class GrpcOfficialSource implements ChatSource {
           return;
         }
         reqAbort.signal.addEventListener('abort', onAbort, { once: true });
-        fetchPromise.then(
+        promise.then(
           (value) => {
             if (settled) {
               return;
@@ -495,23 +514,30 @@ export class GrpcOfficialSource implements ChatSource {
           },
         );
       });
+    };
+
+    let body: {
+      items?: Array<{ liveStreamingDetails?: { activeLiveChatId?: string } }>;
+    };
+    try {
+      const res = await raceWithAbort(this.fetchFn(url, { signal: reqAbort.signal }));
+      if (!res.ok) {
+        const msg = `Error YouTube videos.list (${res.status}) al buscar activeLiveChatId`;
+        if (res.status === 400 || res.status === 401 || res.status === 403 || res.status === 404) {
+          throw new FatalSourceError(msg);
+        }
+        throw new Error(msg);
+      }
+      body = (await raceWithAbort(res.json())) as {
+        items?: Array<{ liveStreamingDetails?: { activeLiveChatId?: string } }>;
+      };
     } finally {
       if (timer !== undefined) {
         clearTimeout(timer);
       }
       externalSignal?.removeEventListener('abort', onExternalAbort);
     }
-    if (!res.ok) {
-      const msg = `Error YouTube videos.list (${res.status}) al buscar activeLiveChatId`;
-      if (res.status === 400 || res.status === 401 || res.status === 403 || res.status === 404) {
-        throw new FatalSourceError(msg);
-      }
-      throw new Error(msg);
-    }
 
-    const body = (await res.json()) as {
-      items?: Array<{ liveStreamingDetails?: { activeLiveChatId?: string } }>;
-    };
     const activeLiveChatId = body.items?.[0]?.liveStreamingDetails?.activeLiveChatId;
     if (!activeLiveChatId) {
       throw new FatalSourceError(`El video ${videoId} no tiene un activeLiveChatId activo`);
@@ -535,50 +561,58 @@ export class GrpcOfficialSource implements ChatSource {
 
     let kind: ChatMessageKind | null = null;
     let isSuperChat = false;
-    let text = snippet.display_message ?? '';
+    const displayMsg = snippet.display_message?.trim() ?? '';
+    let text = displayMsg;
     let amountDisplay: string | undefined;
     let amountMicros: number | undefined;
     let currency: string | undefined;
 
+    const parseAmountMicros = (raw: string | number | undefined): number | undefined => {
+      if (raw === undefined || raw === null || raw === '') {
+        return undefined;
+      }
+      const num = Number(raw);
+      return Number.isFinite(num) && num > 0 ? num : undefined;
+    };
+
     if (rawType === 'TEXT_MESSAGE_EVENT' || rawType === '1') {
       kind = 'text';
-      text = snippet.text_message_details?.message_text ?? text;
-      if (!text.trim()) {
+      text = snippet.text_message_details?.message_text?.trim() || displayMsg;
+      if (!text) {
         return null;
       }
     } else if (rawType === 'SUPER_CHAT_EVENT' || rawType === '15') {
       kind = 'superchat';
       isSuperChat = true;
-      text = snippet.super_chat_details?.user_comment ?? text;
-      amountDisplay = snippet.super_chat_details?.amount_display_string;
-      amountMicros = snippet.super_chat_details?.amount_micros
-        ? Number(snippet.super_chat_details.amount_micros)
-        : undefined;
-      currency = snippet.super_chat_details?.currency;
+      text = snippet.super_chat_details?.user_comment?.trim() || displayMsg || 'Super Chat';
+      amountDisplay = snippet.super_chat_details?.amount_display_string?.trim() || undefined;
+      amountMicros = parseAmountMicros(snippet.super_chat_details?.amount_micros);
+      currency = snippet.super_chat_details?.currency?.trim() || undefined;
     } else if (rawType === 'SUPER_STICKER_EVENT' || rawType === '16') {
       kind = 'supersticker';
       isSuperChat = true;
-      text = snippet.super_sticker_details?.super_sticker_metadata?.alt_text ?? 'Super Sticker';
-      amountDisplay = snippet.super_sticker_details?.amount_display_string;
-      amountMicros = snippet.super_sticker_details?.amount_micros
-        ? Number(snippet.super_sticker_details.amount_micros)
-        : undefined;
-      currency = snippet.super_sticker_details?.currency;
+      text =
+        snippet.super_sticker_details?.super_sticker_metadata?.alt_text?.trim() ||
+        displayMsg ||
+        'Super Sticker';
+      amountDisplay = snippet.super_sticker_details?.amount_display_string?.trim() || undefined;
+      amountMicros = parseAmountMicros(snippet.super_sticker_details?.amount_micros);
+      currency = snippet.super_sticker_details?.currency?.trim() || undefined;
     } else if (rawType === 'NEW_SPONSOR_EVENT' || rawType === '7') {
       kind = 'membership';
-      text =
-        snippet.display_message ||
-        `Nuevo miembro (${snippet.new_sponsor_details?.member_level_name ?? 'Canal'})`;
+      const levelName = snippet.new_sponsor_details?.member_level_name?.trim() || 'Canal';
+      text = displayMsg || `Nuevo miembro (${levelName})`;
     } else if (rawType === 'MEMBER_MILESTONE_CHAT_EVENT' || rawType === '17') {
       kind = 'membership';
       text =
-        snippet.member_milestone_chat_details?.user_comment ||
-        snippet.display_message ||
+        snippet.member_milestone_chat_details?.user_comment?.trim() ||
+        displayMsg ||
         'Aniversario de miembro';
     } else if (rawType === 'MEMBERSHIP_GIFTING_EVENT' || rawType === '18') {
       kind = 'gift_membership';
-      const count = snippet.membership_gifting_details?.gift_memberships_count ?? 1;
-      text = snippet.display_message || `Regaló ${count} membresías`;
+      const rawCount = snippet.membership_gifting_details?.gift_memberships_count;
+      const count = typeof rawCount === 'number' && rawCount > 0 ? rawCount : 1;
+      text = displayMsg || `Regaló ${count} membresías`;
     }
 
     if (!kind) {

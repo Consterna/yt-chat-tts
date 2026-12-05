@@ -85,6 +85,8 @@ let reconnectTimer = null;
 let toastTimer = null;
 let currentVoice = 'es-CO-GonzaloNeural';
 let currentBlockedUsers = [];
+let currentTtsEnabled = true;
+let currentIsPaused = false;
 
 function trackDirtyFields(ids) {
   for (const id of ids) {
@@ -98,11 +100,13 @@ function trackDirtyFields(ids) {
 
 trackDirtyFields([...SOURCE_FORM_FIELD_IDS, ...SETTINGS_FORM_FIELD_IDS]);
 
-els.volumeInput?.addEventListener('input', () => {
+const syncVolumeLabel = () => {
   if (els.volumeValue && els.volumeInput) {
     els.volumeValue.textContent = `${els.volumeInput.value}%`;
   }
-});
+};
+els.volumeInput?.addEventListener('input', syncVolumeLabel);
+els.volumeInput?.addEventListener('change', syncVolumeLabel);
 
 els.obsPasswordInput?.addEventListener('input', () => {
   if (els.obsPasswordInput && els.obsPasswordInput.value.length > 0 && els.chkObsClearPassword) {
@@ -116,6 +120,24 @@ els.chkObsClearPassword?.addEventListener('change', () => {
   }
 });
 
+function hideToast() {
+  if (toastTimer) {
+    clearTimeout(toastTimer);
+    toastTimer = null;
+  }
+  if (!els.toast) {
+    return;
+  }
+  els.toast.classList.remove('toast-open');
+  try {
+    if (els.toast.matches(':popover-open')) {
+      els.toast.hidePopover();
+    }
+  } catch {
+    // Ignore hide failure
+  }
+}
+
 function showToast(level, message) {
   if (!els.toast || !els.toastMessage) {
     return;
@@ -127,27 +149,15 @@ function showToast(level, message) {
       els.toast.showPopover();
     }
   } catch {
-    els.toast.classList.remove('hidden');
+    els.toast.classList.add('toast-open');
   }
   if (toastTimer) {
     clearTimeout(toastTimer);
   }
-  toastTimer = setTimeout(() => {
-    try {
-      els.toast.hidePopover();
-    } catch {
-      // Ignore hide failure
-    }
-  }, 5_000);
+  toastTimer = setTimeout(hideToast, 5_000);
 }
 
-els.toastClose?.addEventListener('click', () => {
-  try {
-    els.toast.hidePopover();
-  } catch {
-    // Ignore hide failure
-  }
-});
+els.toastClose?.addEventListener('click', hideToast);
 
 function setPill(el, text, tone) {
   if (!el) return;
@@ -222,7 +232,20 @@ function renderObsStatus(connected, streamAudio) {
   }
 }
 
+function renderTtsPill() {
+  if (!currentTtsEnabled) {
+    setPill(els.pillTts, 'TTS: Desactivado', 'neutral');
+    return;
+  }
+  setPill(
+    els.pillTts,
+    currentIsPaused ? 'TTS: Pausado' : 'TTS: Activo',
+    currentIsPaused ? 'warn' : 'ok',
+  );
+}
+
 function renderQueue(queue, isPaused) {
+  currentIsPaused = Boolean(isPaused);
   if (els.queueCount) {
     els.queueCount.textContent = String(queue.length);
   }
@@ -230,10 +253,10 @@ function renderQueue(queue, isPaused) {
     els.statQueued.textContent = String(queue.length);
   }
   if (els.btnPause) {
-    els.btnPause.textContent = isPaused ? 'Reanudar TTS' : 'Pausar TTS';
-    els.btnPause.setAttribute('aria-pressed', String(isPaused));
+    els.btnPause.textContent = currentIsPaused ? 'Reanudar TTS' : 'Pausar TTS';
+    els.btnPause.setAttribute('aria-pressed', String(currentIsPaused));
   }
-  setPill(els.pillTts, isPaused ? 'TTS: Pausado' : 'TTS: Activo', isPaused ? 'warn' : 'ok');
+  renderTtsPill();
 
   if (!els.queueList) return;
   els.queueList.replaceChildren();
@@ -473,13 +496,15 @@ function applyConfigToForm(config, hasObsPassword = false) {
   }
   setFieldIfClean(els.obsPlayerNameInput, 'value', config.obs.playerInputName);
 
-  setFieldIfClean(els.chkTtsEnabled, 'checked', Boolean(config.tts.enabled));
+  currentTtsEnabled = Boolean(config.tts.enabled);
+  setFieldIfClean(els.chkTtsEnabled, 'checked', currentTtsEnabled);
   setFieldIfClean(els.chkSpeakAuthor, 'checked', Boolean(config.tts.speakAuthor));
   setFieldIfClean(els.chkStripUrls, 'checked', Boolean(config.filters.stripUrls));
   setFieldIfClean(els.chkIgnoreCommands, 'checked', Boolean(config.filters.ignoreBotCommands));
   setFieldIfClean(els.chkMembersOnly, 'checked', Boolean(config.filters.readMembersOnly));
   setFieldIfClean(els.chkObsEnabled, 'checked', Boolean(config.obs.enabled));
 
+  renderTtsPill();
   syncMuteButtons();
 }
 
@@ -525,25 +550,28 @@ async function loadVoices() {
     const res = await fetch('/api/voices');
     if (!res.ok) return;
     const data = await res.json();
+    const isVoiceDirty = dirtyFields.has('voice-select');
+    const selectedBefore = isVoiceDirty ? els.voiceSelect.value : '';
+    const targetVoice = selectedBefore || currentVoice;
     els.voiceSelect.replaceChildren();
-    let foundCurrent = false;
+    let foundTarget = false;
     for (const v of data.voices ?? []) {
       const opt = document.createElement('option');
       opt.value = v.ShortName;
       opt.textContent = `${v.Locale} — ${v.FriendlyName}`;
-      if (v.ShortName === currentVoice) {
-        foundCurrent = true;
+      if (v.ShortName === targetVoice) {
+        foundTarget = true;
       }
       els.voiceSelect.appendChild(opt);
     }
-    if (!foundCurrent && currentVoice) {
+    if (!foundTarget && targetVoice) {
       const fallback = document.createElement('option');
-      fallback.value = currentVoice;
-      fallback.textContent = currentVoice;
+      fallback.value = targetVoice;
+      fallback.textContent = targetVoice;
       els.voiceSelect.prepend(fallback);
     }
-    if (!dirtyFields.has('voice-select')) {
-      els.voiceSelect.value = currentVoice;
+    if (targetVoice) {
+      els.voiceSelect.value = targetVoice;
     }
   } catch {
     // Keep existing options if request fails
@@ -622,7 +650,15 @@ els.settingsForm?.addEventListener('submit', async (event) => {
     obsPatch.password = typedPassword;
   }
 
-  const volumeRatio = Math.min(1, Math.max(0, Number(els.volumeInput?.value ?? 100) / 100));
+  const parseNumberInput = (el, fallback) => {
+    const raw = el?.value;
+    if (raw === undefined || raw === null || String(raw).trim() === '') {
+      return fallback;
+    }
+    return Number(raw);
+  };
+
+  const volumeRatio = Math.min(1, Math.max(0, parseNumberInput(els.volumeInput, 100) / 100));
 
   const updated = await patchConfig({
     tts: {
@@ -633,12 +669,12 @@ els.settingsForm?.addEventListener('submit', async (event) => {
       pitch: els.pitchInput?.value.trim() || '+0Hz',
       volume: volumeRatio,
       speakAuthor: Boolean(els.chkSpeakAuthor?.checked),
-      maxQueueSize: Number(els.maxQueueInput?.value ?? 40),
+      maxQueueSize: parseNumberInput(els.maxQueueInput, 40),
     },
     filters: {
-      cooldownMs: Number(els.cooldownInput?.value ?? 4000),
-      maxLength: Number(els.maxlenInput?.value ?? 180),
-      maxEmojiCount: Number(els.maxEmojisInput?.value ?? 6),
+      cooldownMs: parseNumberInput(els.cooldownInput, 4000),
+      maxLength: parseNumberInput(els.maxlenInput, 180),
+      maxEmojiCount: parseNumberInput(els.maxEmojisInput, 6),
       blockedUsers,
       blockedWords,
       stripUrls: Boolean(els.chkStripUrls?.checked),

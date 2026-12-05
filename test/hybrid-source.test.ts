@@ -102,6 +102,16 @@ describe('extractYouTubeTarget', () => {
       liveChatId: validChatId,
     });
     expect(extractYouTubeTarget('https://example.com/video/123')).toBeNull();
+    expect(extractYouTubeTarget('HTTP://www.youtube.com/watch?v=abc123XYZ_-')).toMatchObject({
+      kind: 'videoId',
+      videoId: 'abc123XYZ_-',
+    });
+    expect(
+      extractYouTubeTarget('https://www.youtube-nocookie.com/embed/abc123XYZ_-'),
+    ).toMatchObject({
+      kind: 'videoId',
+      videoId: 'abc123XYZ_-',
+    });
   });
 });
 
@@ -438,6 +448,200 @@ describe('GrpcOfficialSource', () => {
     expect(isFatalSourceError(errors[0])).toBe(true);
     await streamErrorSource.stop();
   });
+
+  it('survives async CANCELLED error on cancel(), stops cleanly on offline_at, resets stale page_token on target switch, and enforces timeout on res.json()', async () => {
+    class CancellingErrorGrpcStream extends EventEmitter implements GrpcReadableStream {
+      cancel(): void {
+        queueMicrotask(() => {
+          this.emit(
+            'error',
+            Object.assign(new Error('1 CANCELLED: Cancelled on client'), { code: 1 }),
+          );
+        });
+      }
+    }
+
+    const requests: GrpcStreamListRequest[] = [];
+    const streams: CancellingErrorGrpcStream[] = [];
+    const source = new GrpcOfficialSource({
+      apiKey: 'key',
+      clientFactory: async () => ({
+        StreamList(req) {
+          requests.push(req);
+          const s = new CancellingErrorGrpcStream();
+          streams.push(s);
+          return s;
+        },
+        close() {},
+      }),
+    });
+
+    const statuses: SourceStatus[] = [];
+    const errors: Error[] = [];
+    const chatIdA = 'Cg0KC01PVkSUVklERU8xMjM0NTY3ODkw';
+    const chatIdB = 'Cg0KC01PVkSUVklERU85ODc2NTQzMjEw';
+
+    await source.start(chatIdA, {
+      onEvent: () => {},
+      onStatus: (s) => statuses.push(s),
+      onError: (e) => errors.push(e),
+    });
+
+    streams[0]!.emit('data', { next_page_token: 'TOKEN_STREAM_A', items: [] });
+    // Stopping must not throw uncaught 'error' even when cancel() emits CANCELLED asynchronously
+    await source.stop();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(errors).toHaveLength(0);
+
+    // Switching to a different liveChatId must NOT reuse TOKEN_STREAM_A
+    await source.start(chatIdB, {
+      onEvent: () => {},
+      onStatus: (s) => statuses.push(s),
+      onError: (e) => errors.push(e),
+    });
+    expect(requests[1]?.page_token).toBeUndefined();
+
+    // Receiving offline_at followed by stream 'end' must mark disconnected and NOT emit onError
+    streams[1]!.emit('data', { offline_at: '2026-12-05T03:00:00Z', items: [] });
+    streams[1]!.emit('end');
+    await new Promise((r) => setTimeout(r, 10));
+    expect(
+      statuses.some((s) => s.state === 'disconnected' && s.message.includes('finalizada')),
+    ).toBe(true);
+    expect(errors).toHaveLength(0);
+
+    // Stalled res.json() body must respect fetchTimeoutMs
+    const stalledJsonSource = new GrpcOfficialSource({
+      apiKey: 'key',
+      fetchTimeoutMs: 40,
+      fetchFn: async () =>
+        ({
+          ok: true,
+          status: 200,
+          json: () => new Promise(() => {}),
+        }) as unknown as Response,
+    });
+    await expect(
+      stalledJsonSource.start('dQw4w9WgXcQ', { onEvent: () => {}, onStatus: () => {} }),
+    ).rejects.toThrow(/abortada o fuera de tiempo/i);
+  });
+
+  it('handles protoLoader defaults:true empty strings and zero defaults in mapProtoMessage', async () => {
+    const streamHolder = { current: null as FakeGrpcStream | null };
+    const events: ChatEvent[] = [];
+
+    const source = new GrpcOfficialSource({
+      apiKey: 'key',
+      clientFactory: async () => ({
+        StreamList() {
+          const s = new FakeGrpcStream();
+          streamHolder.current = s;
+          return s;
+        },
+        close() {},
+      }),
+    });
+
+    await source.start('Cg0KC01PVkSUVklERU8xMjM0NTY3ODkw', {
+      onEvent: (e) => events.push(e),
+      onStatus: () => {},
+    });
+
+    const now = new Date().toISOString();
+    streamHolder.current!.emit('data', {
+      items: [
+        {
+          id: 'sc-empty-comment',
+          snippet: {
+            type: 'SUPER_CHAT_EVENT',
+            published_at: now,
+            display_message: '',
+            super_chat_details: {
+              user_comment: '',
+              amount_display_string: '',
+              amount_micros: '0',
+              currency: '',
+            },
+          },
+          author_details: { display_name: 'Ana' },
+        },
+        {
+          id: 'ss-empty-alt',
+          snippet: {
+            type: 'SUPER_STICKER_EVENT',
+            published_at: now,
+            display_message: '',
+            super_sticker_details: {
+              amount_display_string: '$2.00',
+              amount_micros: '2000000',
+              currency: 'USD',
+              super_sticker_metadata: { alt_text: '' },
+            },
+          },
+          author_details: { display_name: 'Luis' },
+        },
+        {
+          id: 'txt-display-fallback',
+          snippet: {
+            type: 'TEXT_MESSAGE_EVENT',
+            published_at: now,
+            display_message: 'Hola desde display_message',
+            text_message_details: { message_text: '' },
+          },
+          author_details: { display_name: 'Pepe' },
+        },
+        {
+          id: 'sponsor-empty-level',
+          snippet: {
+            type: 'NEW_SPONSOR_EVENT',
+            published_at: now,
+            display_message: '',
+            new_sponsor_details: { member_level_name: '' },
+          },
+          author_details: { display_name: 'Marta' },
+        },
+        {
+          id: 'gift-zero-count',
+          snippet: {
+            type: 'MEMBERSHIP_GIFTING_EVENT',
+            published_at: now,
+            display_message: '',
+            membership_gifting_details: { gift_memberships_count: 0 },
+          },
+          author_details: { display_name: 'Sofia' },
+        },
+      ],
+    });
+
+    expect(events).toHaveLength(5);
+    expect(events[0]).toMatchObject({
+      id: 'sc-empty-comment',
+      text: 'Super Chat',
+      amountDisplay: undefined,
+      amountMicros: undefined,
+      currency: undefined,
+    });
+    expect(events[1]).toMatchObject({
+      id: 'ss-empty-alt',
+      text: 'Super Sticker',
+      amountDisplay: '$2.00',
+      amountMicros: 2_000_000,
+    });
+    expect(events[2]).toMatchObject({
+      id: 'txt-display-fallback',
+      text: 'Hola desde display_message',
+    });
+    expect(events[3]).toMatchObject({
+      id: 'sponsor-empty-level',
+      text: 'Nuevo miembro (Canal)',
+    });
+    expect(events[4]).toMatchObject({
+      id: 'gift-zero-count',
+      text: 'Regaló 1 membresías',
+    });
+
+    await source.stop();
+  });
 });
 
 describe('InnerTubeSource', () => {
@@ -572,6 +776,18 @@ describe('InnerTubeSource', () => {
     (noIdMsg as { id?: string }).id = undefined;
     fakeChatEmitter.emit('chat-update', new FakeAddChatItemAction(noIdMsg));
     expect(events).toHaveLength(1);
+
+    // 4) Author badge icon_type OWNER and VERIFIED must set isOwner/isVerified even if Author.is_creator is undefined
+    const ownerMsg = new FakeLiveChatTextMessage('Mensaje del dueño', 'StreamerOwner', 'UC_owner');
+    ownerMsg.id = 'msg-owner-1';
+    (ownerMsg.author as any).badges = [
+      { type: 'LiveChatAuthorBadge', icon_type: 'OWNER' },
+      { type: 'LiveChatAuthorBadge', icon_type: 'VERIFIED' },
+    ];
+    fakeChatEmitter.emit('chat-update', new FakeAddChatItemAction(ownerMsg));
+    expect(events).toHaveLength(2);
+    expect(events[1]?.isOwner).toBe(true);
+    expect(events[1]?.isVerified).toBe(true);
 
     await source.stop();
   });
@@ -1142,6 +1358,106 @@ describe('HybridChatSource', () => {
     expect(hybrid.getStatus().state).toBe('error');
 
     vi.useRealTimers();
+    await hybrid.stop();
+  });
+
+  it('clears innertubeRecoveryTimer on natural disconnected status (offline_at) and resets seenIds when switching targets or restarting mock', async () => {
+    vi.useFakeTimers();
+    let innertubeStarts = 0;
+    let grpcStarts = 0;
+    let grpcCb: SourceCallbacks | null = null;
+
+    const hybrid = new HybridChatSource({
+      apiKey: 'test-key',
+      baseBackoffMs: 10,
+      maxInnertubeFailures: 1,
+      innertubeCooldownMs: 2_000,
+      innertubeFactory: () => ({
+        name: 'innertube',
+        async start(_t, cb) {
+          innertubeStarts += 1;
+          cb.onError?.(new Error('429'));
+        },
+        async stop() {},
+      }),
+      grpcFactory: () => ({
+        name: 'grpc',
+        async start(t, cb) {
+          grpcStarts += 1;
+          grpcCb = cb;
+          cb.onStatus({
+            state: 'connected',
+            activeProvider: 'grpc',
+            target: t,
+            resolvedVideoId: t,
+            message: 'gRPC conectado',
+            reconnectAttempts: 0,
+            quotaUnitsUsed: 5,
+          });
+        },
+        async stop() {},
+      }),
+    });
+
+    await hybrid.start('dQw4w9WgXcQ', 'auto', {
+      onEvent: () => {},
+      onStatus: () => {},
+    });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(grpcStarts).toBe(1);
+
+    // Broadcast ends naturally (offline_at -> disconnected)
+    grpcCb!.onStatus({
+      state: 'disconnected',
+      activeProvider: 'grpc',
+      target: 'dQw4w9WgXcQ',
+      resolvedVideoId: 'dQw4w9WgXcQ',
+      message: 'Transmisión finalizada',
+      reconnectAttempts: 0,
+      quotaUnitsUsed: 5,
+    });
+
+    // Advancing past innertubeCooldownMs must NOT resurrect InnerTube on an ended stream
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(innertubeStarts).toBe(1);
+    expect(hybrid.getStatus().state).toBe('disconnected');
+
+    vi.useRealTimers();
+
+    // Restarting mock mode must clear seenIds so fresh mock-msg-1 is delivered instead of deduplicated
+    const receivedMock: string[] = [];
+    const mockHybrid = new HybridChatSource({
+      mockFactory: () => ({
+        name: 'mock',
+        async start(_t, cb) {
+          cb.onEvent({
+            id: 'mock-msg-1',
+            source: 'mock',
+            kind: 'text',
+            priority: 'normal',
+            authorId: 'UC_1',
+            authorName: 'Tester',
+            isOwner: false,
+            isModerator: false,
+            isMember: false,
+            isVerified: false,
+            text: 'Hola mock',
+            publishedAt: new Date().toISOString(),
+          });
+        },
+        async stop() {},
+      }),
+    });
+    await mockHybrid.start('mock', 'mock', {
+      onEvent: (e) => receivedMock.push(e.id),
+      onStatus: () => {},
+    });
+    await mockHybrid.start('mock', 'mock', {
+      onEvent: (e) => receivedMock.push(e.id),
+      onStatus: () => {},
+    });
+    expect(receivedMock).toEqual(['mock-msg-1', 'mock-msg-1']);
+    await mockHybrid.stop();
     await hybrid.stop();
   });
 });

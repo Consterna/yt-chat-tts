@@ -281,6 +281,84 @@ describe('RuntimeController lifecycle, cancellation, mute_user, and ActionBus', 
 
     await runtime.stop();
   });
+
+  it('preserves truthful streamAudio state when OBS rejects SetInputAudioMonitorType and clears watchdog when playerCount drops to 0', async () => {
+    let sourceCb: SourceCallbacks | null = null;
+    const fakeSource: ChatSource = {
+      name: 'mock',
+      async start(_t, cb) {
+        sourceCb = cb;
+      },
+      async stop() {},
+    };
+
+    const obsClient = new MockObsClient();
+    obsClient.monitorType = OBS_MONITOR_AND_OUTPUT;
+    let failSetMonitor = false;
+    const origCall = obsClient.call.bind(obsClient);
+    obsClient.call = async (type: any, data: any) => {
+      if (type === 'SetInputAudioMonitorType' && failSetMonitor) {
+        throw new Error('No source was found');
+      }
+      return origCall(type, data);
+    };
+
+    const configStore = new ConfigStore({
+      dbPath: ':memory:',
+      envDefaults: {
+        target: 'mock',
+        sourceMode: 'mock',
+        filters: { cooldownMs: 0 },
+        obs: { enabled: true, streamAudioEnabled: true },
+      },
+    });
+    const runtime = new RuntimeController({
+      configStore,
+      chatSource: new HybridChatSource({ mockFactory: () => fakeSource }),
+      ttsManager: new TtsManager({
+        edgeProvider: {
+          name: 'edge',
+          synthesize: async (req) => ({
+            buffer: Buffer.from(req.text),
+            mimeType: 'audio/mpeg',
+            provider: 'edge',
+          }),
+        },
+      }),
+      obsBridge: new ObsBridge({ clientFactory: () => obsClient }),
+      playbackWatchdogMs: 50,
+    });
+
+    await runtime.start();
+    expect(runtime.getSnapshot().obsConnected).toBe(true);
+    expect(runtime.getSnapshot().obsStreamAudio).toBe(true);
+
+    // Reject OBS SetInputAudioMonitorType when trying to toggle off -> must stay true honestly!
+    failSetMonitor = true;
+    await runtime.handleClientMessage({ type: 'set_stream_audio', enabled: false });
+    expect(runtime.getSnapshot().obsStreamAudio).toBe(true);
+    expect(runtime.getSnapshot().config.obs.streamAudioEnabled).toBe(true);
+
+    // Watchdog must be cleared when playerCount drops to 0, then fire cleanly after reconnect
+    runtime.setPlayerCount(1);
+    sourceCb!.onEvent(makeChatEvent('wd-disconnect', 'mensaje activo', 'Viewer', 'UC_wd'));
+    await expect
+      .poll(() => runtime.getSnapshot().currentSpeech?.item.event.id)
+      .toBe('wd-disconnect');
+    runtime.setPlayerCount(0);
+    await new Promise((r) => setTimeout(r, 80));
+    expect(runtime.getSnapshot().currentSpeech?.item.event.id).toBe('wd-disconnect');
+
+    runtime.setPlayerCount(1);
+    await expect
+      .poll(
+        () =>
+          runtime.getSnapshot().recentMessages.find((r) => r.event.id === 'wd-disconnect')?.status,
+      )
+      .toBe('error');
+
+    await runtime.stop();
+  });
 });
 
 describe('ObsBridge epoch/seq, monitor sync, and exponential backoff', () => {
@@ -657,6 +735,98 @@ describe('ObsBridge epoch/seq, monitor sync, and exponential backoff', () => {
     expect(snap.config.obs.playerInputName).toBe('CustomPlayer');
     expect(snap.config.obs.signalInputName).toBe('CustomSignal');
     expect(snap.config.obs.streamAudioEnabled).toBe(false);
+
+    await runtime.stop();
+  });
+
+  it('updates recentMessages on clear_queue, resize trim, and watchdog stop_audio, and prevents stale concurrent updateConfig from stopping newer source/OBS', async () => {
+    let sourceCb: SourceCallbacks | null = null;
+    const sourceLog: string[] = [];
+    const fakeSource: ChatSource = {
+      name: 'mock',
+      async start(target, cb) {
+        sourceCb = cb;
+        sourceLog.push(`start:${target}`);
+      },
+      async stop() {
+        sourceLog.push('stop');
+      },
+    };
+
+    const configStore = new ConfigStore({
+      dbPath: ':memory:',
+      envDefaults: {
+        target: 'initial-target',
+        sourceMode: 'mock',
+        filters: { cooldownMs: 0 },
+        obs: { enabled: false },
+      },
+    });
+    const chatSource = new HybridChatSource({ mockFactory: () => fakeSource });
+    const ttsManager = new TtsManager({
+      edgeProvider: {
+        name: 'edge',
+        synthesize: async (req) => ({
+          buffer: Buffer.from(req.text),
+          mimeType: 'audio/mpeg',
+          provider: 'edge',
+        }),
+      },
+    });
+    const obsBridge = new ObsBridge({ clientFactory: () => new MockObsClient() });
+
+    const runtime = new RuntimeController({
+      configStore,
+      chatSource,
+      ttsManager,
+      obsBridge,
+      playbackWatchdogMs: 40,
+    });
+    const wsEvents: WsServerMessage[] = [];
+    runtime.subscribe((m) => wsEvents.push(m));
+    await runtime.start();
+
+    // 1) Shrinking maxQueueSize trims excess items and updates recentMessages to dropped (queue_overflow)
+    await runtime.handleClientMessage({ type: 'pause' });
+    sourceCb!.onEvent(makeChatEvent('q1', 'uno', 'A', 'UC_1'));
+    sourceCb!.onEvent(makeChatEvent('q2', 'dos', 'B', 'UC_2'));
+    sourceCb!.onEvent(makeChatEvent('q3', 'tres', 'C', 'UC_3'));
+    await new Promise((r) => setTimeout(r, 15));
+    await runtime.updateConfig({ tts: { maxQueueSize: 2 } });
+    expect(runtime.getSnapshot().queue.map((x) => x.event.id)).toEqual(['q2', 'q3']);
+    expect(runtime.getSnapshot().recentMessages.find((r) => r.event.id === 'q1')).toMatchObject({
+      status: 'dropped',
+      reason: 'queue_overflow',
+    });
+
+    // 2) clear_queue marks cleared queued items as dropped (queue_cleared) instead of stuck queued
+    await runtime.handleClientMessage({ type: 'clear_queue' });
+    expect(runtime.getSnapshot().queue).toHaveLength(0);
+    expect(runtime.getSnapshot().recentMessages.find((r) => r.event.id === 'q2')).toMatchObject({
+      status: 'dropped',
+      reason: 'queue_cleared',
+    });
+    expect(runtime.getSnapshot().recentMessages.find((r) => r.event.id === 'q3')).toMatchObject({
+      status: 'dropped',
+      reason: 'queue_cleared',
+    });
+
+    // 3) Watchdog timeout broadcasts stop_audio and marks message status as error
+    runtime.setPlayerCount(1);
+    await runtime.handleClientMessage({ type: 'resume' });
+    sourceCb!.onEvent(makeChatEvent('w1', 'audio colgado', 'D', 'UC_4'));
+    await expect
+      .poll(() => runtime.getSnapshot().recentMessages.find((r) => r.event.id === 'w1')?.status)
+      .toBe('error');
+    expect(wsEvents.some((m) => m.type === 'stop_audio')).toBe(true);
+
+    // 4) Concurrent target updates must end with the latest target started and never stopped afterwards
+    sourceLog.length = 0;
+    await Promise.all([
+      runtime.updateConfig({ target: 'target-A' }),
+      runtime.updateConfig({ target: 'target-B' }),
+    ]);
+    expect(sourceLog.at(-1)).toBe('start:target-B');
 
     await runtime.stop();
   });

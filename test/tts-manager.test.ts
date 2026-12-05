@@ -759,4 +759,126 @@ describe('SapiFallbackProvider', () => {
 
     await provider.dispose();
   });
+
+  it('aborts a mutex-queued request immediately without waiting for an in-flight worker call', async () => {
+    let releaseFirst: (() => void) | null = null;
+    const spawnFn: SapiSpawnFn = () => {
+      const stdin = new PassThrough();
+      const stdout = new PassThrough();
+      const child: any = new EventEmitter();
+      child.stdin = stdin;
+      child.stdout = stdout;
+      child.stderr = new PassThrough();
+      child.exitCode = null;
+      child.kill = vi.fn();
+
+      const rl = readline.createInterface({ input: stdin, terminal: false });
+      rl.on('line', async (line) => {
+        const req = JSON.parse(line);
+        if (req.text === 'Lento 1') {
+          await new Promise<void>((resolve) => {
+            releaseFirst = resolve;
+          });
+        }
+        await fs.writeFile(req.outPath, Buffer.from(`WAV:${req.text}`));
+        stdout.write(JSON.stringify({ id: req.id, ok: true }) + '\n');
+      });
+
+      return child;
+    };
+
+    const provider = new SapiFallbackProvider({
+      platform: 'win32',
+      timeoutMs: 5_000,
+      spawnFn,
+    });
+
+    const p1 = provider.synthesize({
+      text: 'Lento 1',
+      voice: 'es-CO-GonzaloNeural',
+      rate: '+0%',
+      pitch: '+0Hz',
+    });
+
+    await expect.poll(() => releaseFirst !== null).toBe(true);
+
+    const abort2 = new AbortController();
+    const p2 = provider.synthesize(
+      {
+        text: 'Abortado en cola',
+        voice: 'es-CO-GonzaloNeural',
+        rate: '+0%',
+        pitch: '+0Hz',
+      },
+      { signal: abort2.signal },
+    );
+
+    abort2.abort();
+    const p2Outcome = await Promise.race([
+      p2.then(
+        () => 'resolved',
+        (err: Error) => err.name,
+      ),
+      new Promise<string>((r) => setTimeout(() => r('hung'), 100)),
+    ]);
+    expect(p2Outcome).toBe('AbortError');
+
+    // First call and subsequent third call must still succeed without deadlocking the mutex
+    releaseFirst!();
+    const res1 = await p1;
+    expect(res1.buffer.toString()).toBe('WAV:Lento 1');
+
+    const res3 = await provider.synthesize({
+      text: 'Tercero OK',
+      voice: 'es-CO-GonzaloNeural',
+      rate: '+0%',
+      pitch: '+0Hz',
+    });
+    expect(res3.buffer.toString()).toBe('WAV:Tercero OK');
+
+    await provider.dispose();
+  });
+
+  it.runIf(process.platform === 'win32')(
+    'cleans up temp WAV file on real Windows mid-Speak abort without leaking files',
+    async () => {
+      const os = await import('node:os');
+      const path = await import('node:path');
+      const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'yt-sapi-abort-'));
+      try {
+        const provider = new SapiFallbackProvider({ tempDir: tmpDir, timeoutMs: 8_000 });
+        // Warm up the worker first so the second call enters Speak() immediately
+        await provider.synthesize({
+          text: 'Inicio',
+          voice: 'es-CO-GonzaloNeural',
+          rate: '+0%',
+          pitch: '+0Hz',
+        });
+
+        const longText =
+          'Esta es una oración suficientemente larga para forzar un aborto durante la escritura del archivo WAV. '.repeat(
+            40,
+          );
+        const controller = new AbortController();
+        const promise = provider.synthesize(
+          {
+            text: longText,
+            voice: 'es-CO-GonzaloNeural',
+            rate: '-50%',
+            pitch: '+0Hz',
+          },
+          { signal: controller.signal },
+        );
+        setTimeout(() => controller.abort(), 30);
+
+        await expect(promise).rejects.toThrow(/abortada/i);
+        const leftovers = await fs.readdir(tmpDir);
+        expect(leftovers).toEqual([]);
+        await provider.dispose();
+      } finally {
+        await fs.rm(tmpDir, { recursive: true, force: true });
+      }
+    },
+    15_000,
+  );
 });

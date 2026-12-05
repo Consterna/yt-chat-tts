@@ -22,10 +22,20 @@ export class TtsPriorityQueue {
     this.maxSize = maxSize;
   }
 
-  setMaxSize(maxSize: number): void {
-    if (Number.isInteger(maxSize) && maxSize >= 1) {
-      this.maxSize = maxSize;
+  setMaxSize(maxSize: number): QueuedSpeechItem[] {
+    if (!Number.isInteger(maxSize) || maxSize < 1) {
+      return [];
     }
+    this.maxSize = maxSize;
+    const dropped: QueuedSpeechItem[] = [];
+    while (this.size > this.maxSize) {
+      const victim = this.normals.shift() ?? this.members.shift() ?? this.superchats.shift();
+      if (!victim) {
+        break;
+      }
+      dropped.push(victim);
+    }
+    return dropped;
   }
 
   get size(): number {

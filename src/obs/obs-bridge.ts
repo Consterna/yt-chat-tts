@@ -179,25 +179,33 @@ export class ObsBridge {
   }
 
   async setStreamAudioEnabled(enabled: boolean): Promise<boolean> {
-    this.streamAudio = enabled;
-    if (this.settings) {
-      this.settings = { ...this.settings, streamAudioEnabled: enabled };
-    }
-
     if (!this.client || !this.connected || !this.settings) {
+      this.streamAudio = enabled;
+      if (this.settings) {
+        this.settings = { ...this.settings, streamAudioEnabled: enabled };
+      }
       this.callbacks?.onConnectionChange(this.connected, this.streamAudio);
       return false;
     }
 
+    const prevStreamAudio = this.streamAudio;
     const monitorType = enabled ? OBS_MONITOR_AND_OUTPUT : OBS_MONITOR_ONLY;
     try {
       await this.client.call('SetInputAudioMonitorType', {
         inputName: this.settings.playerInputName,
         monitorType,
       });
+      this.streamAudio = enabled;
+      if (this.settings) {
+        this.settings = { ...this.settings, streamAudioEnabled: enabled };
+      }
       this.callbacks?.onConnectionChange(true, this.streamAudio);
       return true;
     } catch (err) {
+      this.streamAudio = prevStreamAudio;
+      if (this.settings) {
+        this.settings = { ...this.settings, streamAudioEnabled: prevStreamAudio };
+      }
       const msg = err instanceof Error ? err.message : String(err);
       this.callbacks?.onLog?.(
         'warn',
@@ -214,13 +222,14 @@ export class ObsBridge {
     }
 
     if (this.client) {
+      const staleClient = this.client;
+      this.client = null;
       try {
-        this.client.removeAllListeners();
-        await this.client.disconnect();
+        staleClient.removeAllListeners();
+        await this.disconnectWithTimeout(staleClient);
       } catch {
         // Ignore stale client errors
       }
-      this.client = null;
     }
 
     const client = this.clientFactory();

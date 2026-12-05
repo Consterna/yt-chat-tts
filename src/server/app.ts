@@ -95,7 +95,21 @@ export async function buildServer(options: ServerOptions): Promise<FastifyInstan
     reply.header('Content-Security-Policy', CSP_HEADER);
   });
 
-  await app.register(fastifyWebsocket);
+  await app.register(fastifyWebsocket, {
+    preClose(done) {
+      const wss = this.websocketServer;
+      if (wss.clients) {
+        for (const client of wss.clients) {
+          try {
+            client.terminate();
+          } catch {
+            // Ignore termination errors during shutdown
+          }
+        }
+      }
+      wss.close(done);
+    },
+  });
   await app.register(fastifyStatic, {
     root: options.publicDir ?? PUBLIC_DIR,
     prefix: '/',
@@ -176,6 +190,7 @@ export async function buildServer(options: ServerOptions): Promise<FastifyInstan
     }
     unsubscribeRuntime();
     sockets.clear();
+    runtime.setPlayerCount(0);
   });
 
   app.get('/', async (_req, reply) => {
@@ -279,7 +294,13 @@ export async function buildServer(options: ServerOptions): Promise<FastifyInstan
       ]);
       if (Array.isArray(remote) && remote.length > 0) {
         cachedVoices = remote
-          .filter((v) => v.Locale.startsWith('es-') || v.Locale.startsWith('en-'))
+          .filter(
+            (v) =>
+              v &&
+              typeof v.Locale === 'string' &&
+              typeof v.ShortName === 'string' &&
+              (v.Locale.startsWith('es-') || v.Locale.startsWith('en-')),
+          )
           .sort((a, b) => {
             const aEs = a.Locale.startsWith('es-') ? 0 : 1;
             const bEs = b.Locale.startsWith('es-') ? 0 : 1;
@@ -330,7 +351,13 @@ export async function buildServer(options: ServerOptions): Promise<FastifyInstan
 
     ws.on('message', (raw) => {
       try {
-        const text = Buffer.isBuffer(raw) ? raw.toString('utf8') : String(raw);
+        const text = Buffer.isBuffer(raw)
+          ? raw.toString('utf8')
+          : Array.isArray(raw)
+            ? Buffer.concat(raw).toString('utf8')
+            : raw instanceof ArrayBuffer
+              ? Buffer.from(raw).toString('utf8')
+              : String(raw);
         const json = JSON.parse(text) as unknown;
         const parsed = WsClientMessageSchema.safeParse(json);
         if (parsed.success) {

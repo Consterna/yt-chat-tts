@@ -33,6 +33,14 @@ test.describe('YT Chat TTS Dock & Player E2E', () => {
     await expect(dockPage.locator('#pill-source')).toContainText('mock: connected');
     await expect(dockPage.locator('#player-missing-banner')).toBeVisible();
 
+    // Closed popover toast must be display:none so it never intercepts clicks or exposes an invisible button
+    const closedToastDisplay = await dockPage.evaluate(() => {
+      const g = globalThis as any;
+      const el = g.document.getElementById('toast');
+      return el ? g.getComputedStyle(el).display : '';
+    });
+    expect(closedToastDisplay).toBe('none');
+
     const playerPage = await context.newPage();
     const playerPlaybackErrors: string[] = [];
     playerPage.on('pageerror', (err) => consoleErrors.push(`player pageerror: ${err.message}`));
@@ -188,6 +196,14 @@ test.describe('YT Chat TTS Dock & Player E2E', () => {
     expect(stateAfterSave.config.obs.streamAudioEnabled).toBe(true);
     expect(stateAfterSave.config.filters.blockedWords).toEqual(['palabrotas', 'spamlink']);
     expect(stateAfterSave.config.tts.volume).toBeCloseTo(0.65, 2);
+
+    // Disabling TTS must reflect accurately in #pill-tts, then re-enable cleanly
+    await dockPage.locator('#chk-tts-enabled').uncheck();
+    await dockPage.locator('#btn-save-settings').click();
+    await expect(dockPage.locator('#pill-tts')).toHaveText('TTS: Desactivado');
+    await dockPage.locator('#chk-tts-enabled').check();
+    await dockPage.locator('#btn-save-settings').click();
+    await expect(dockPage.locator('#pill-tts')).toHaveText('TTS: Activo');
 
     // Run another WCAG scan with settings expanded and live feed populated
     const expandedAxe = await new AxeBuilder({ page: dockPage }).analyze();

@@ -27,6 +27,22 @@ let pendingAutoplaySpeech = null;
 let playbackGen = 0;
 let selectedSinkId = localStorage.getItem('yt_chat_tts_sink_id') || '';
 
+function hideToast() {
+  if (toastTimer) {
+    clearTimeout(toastTimer);
+    toastTimer = null;
+  }
+  if (!els.toast) return;
+  els.toast.classList.remove('toast-open');
+  try {
+    if (els.toast.matches(':popover-open')) {
+      els.toast.hidePopover();
+    }
+  } catch {
+    // Ignore hide failure
+  }
+}
+
 function showToast(level, message) {
   if (!els.toast || !els.toastMessage) return;
   els.toast.dataset.level = level;
@@ -36,27 +52,15 @@ function showToast(level, message) {
       els.toast.showPopover();
     }
   } catch {
-    // Ignore unsupported popover environment
+    els.toast.classList.add('toast-open');
   }
   if (toastTimer) {
     clearTimeout(toastTimer);
   }
-  toastTimer = setTimeout(() => {
-    try {
-      els.toast.hidePopover();
-    } catch {
-      // Ignore hide failure
-    }
-  }, 5_000);
+  toastTimer = setTimeout(hideToast, 5_000);
 }
 
-els.toastClose?.addEventListener('click', () => {
-  try {
-    els.toast.hidePopover();
-  } catch {
-    // Ignore hide failure
-  }
-});
+els.toastClose?.addEventListener('click', hideToast);
 
 function sendWs(msg) {
   if (ws && ws.readyState === WebSocket.OPEN) {
@@ -269,7 +273,7 @@ function connectWs() {
       case 'snapshot': {
         const snap = msg.payload;
         if (els.audio && typeof snap.config?.tts?.volume === 'number') {
-          els.audio.volume = snap.config.tts.volume;
+          els.audio.volume = Math.min(1, Math.max(0, snap.config.tts.volume));
         }
         updateRoutePill(snap.obsStreamAudio);
         if (

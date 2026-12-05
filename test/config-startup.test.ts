@@ -90,6 +90,10 @@ describe('Port and CLI argument parsing', () => {
     expect(() => parseCliArgs(['--host', '   '])).toThrow('Flag --host requires a non-empty value');
     expect(() => parseCliArgs(['--host='])).toThrow('Flag --host requires a non-empty value');
     expect(() => parseCliArgs(['--target'])).toThrow('Flag --target requires a value');
+    expect(() => parseCliArgs(['--target', '   '])).toThrow(
+      'Flag --target requires a non-empty value',
+    );
+    expect(() => parseCliArgs(['--target='])).toThrow('Flag --target requires a non-empty value');
   });
 });
 
@@ -301,8 +305,65 @@ describe('ConfigStore password retention and explicit deletion', () => {
 
     expect(() => ConfigPatchSchema.parse({ tts: { voice: '   ' } })).toThrow();
     expect(() => ConfigPatchSchema.parse({ obs: { playerInputName: '   ' } })).toThrow();
+    expect(() => ConfigPatchSchema.parse({ filters: { blockedUsers: ['   '] } })).toThrow();
+    expect(() => ConfigPatchSchema.parse({ filters: { blockedWords: ['  '] } })).toThrow();
 
     store.close();
+  });
+
+  it('recovers valid persisted settings when SQLite contains a legacy or partially invalid field', async () => {
+    const fs = await import('node:fs/promises');
+    const os = await import('node:os');
+    const path = await import('node:path');
+    const { DatabaseSync } = await import('node:sqlite');
+
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'yt-cfg-recover-'));
+    const dbPath = path.join(tmpDir, 'test.sqlite');
+    try {
+      const db = new DatabaseSync(dbPath);
+      db.exec(`
+        CREATE TABLE settings (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+      `);
+      db.prepare('INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)').run(
+        'app_config',
+        JSON.stringify({
+          target: '@SavedChannel',
+          sourceMode: 'innertube',
+          tts: { voice: 'es-MX-JorgeNeural', rate: 'invalid-rate', volume: 0.7 },
+          filters: {
+            blockedUsers: ['Nightbot', '   ', 'TrollUser'],
+            blockedWords: ['  ', 'spamword'],
+          },
+          obs: {
+            url: 'http://invalid-scheme',
+            password: 'keep-this-obs-password',
+            playerInputName: 'My OBS Player',
+          },
+        }),
+        new Date().toISOString(),
+      );
+      db.close();
+
+      const store = new ConfigStore({ dbPath });
+      const recovered = store.getConfig();
+      expect(recovered.target).toBe('@SavedChannel');
+      expect(recovered.sourceMode).toBe('innertube');
+      expect(recovered.tts.voice).toBe('es-MX-JorgeNeural');
+      expect(recovered.tts.volume).toBe(0.7);
+      expect(recovered.tts.rate).toBe('+0%');
+      expect(recovered.filters.blockedUsers).toEqual(['Nightbot', 'TrollUser']);
+      expect(recovered.filters.blockedWords).toEqual(['spamword']);
+      expect(recovered.obs.password).toBe('keep-this-obs-password');
+      expect(recovered.obs.playerInputName).toBe('My OBS Player');
+      expect(recovered.obs.url).toBe('ws://127.0.0.1:4455');
+      store.close();
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });
 

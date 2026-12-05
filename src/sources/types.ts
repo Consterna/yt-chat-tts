@@ -86,7 +86,7 @@ export function extractYouTubeTarget(rawInput: string): ParsedYouTubeTarget | nu
 
   let parsed: URL;
   try {
-    parsed = new URL(input.startsWith('http') ? input : `https://${input}`);
+    parsed = new URL(/^https?:\/\//i.test(input) ? input : `https://${input}`);
   } catch {
     return null;
   }
@@ -96,7 +96,8 @@ export function extractYouTubeTarget(rawInput: string): ParsedYouTubeTarget | nu
     host === 'youtu.be' ||
     host === 'youtube.com' ||
     host.endsWith('.youtube.com') ||
-    host === 'youtube-nocookie.com';
+    host === 'youtube-nocookie.com' ||
+    host.endsWith('.youtube-nocookie.com');
   if (!isYouTubeHost) {
     return null;
   }
