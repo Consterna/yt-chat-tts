@@ -80,9 +80,58 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function isLoopbackAddress(addr: string | undefined): boolean {
+  if (!addr) {
+    return true;
+  }
+  const lower = addr.trim().toLowerCase();
+  return (
+    lower === '::1' ||
+    lower === '::ffff:127.0.0.1' ||
+    /^127(?:\.\d{1,3}){3}$/.test(lower) ||
+    /^::ffff:127(?:\.\d{1,3}){3}$/.test(lower)
+  );
+}
+
+function isLoopbackHostname(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return (
+    lower === 'localhost' ||
+    lower.endsWith('.localhost') ||
+    lower === '[::1]' ||
+    lower === '::1' ||
+    /^127(?:\.\d{1,3}){3}$/.test(lower)
+  );
+}
+
 function validateOriginAndFetchSite(
   req: FastifyRequest,
 ): { ok: true } | { ok: false; reason: string } {
+  const rawHost = req.headers.host;
+  if (typeof rawHost !== 'string' || !rawHost.trim()) {
+    return { ok: false, reason: 'Encabezado Host requerido' };
+  }
+  const hostHeader = rawHost.trim();
+  let hostUrl: URL;
+  try {
+    hostUrl = new URL(`http://${hostHeader}`);
+  } catch {
+    return { ok: false, reason: 'Encabezado Host inválido' };
+  }
+  if (
+    hostUrl.pathname !== '/' ||
+    hostUrl.search !== '' ||
+    hostUrl.hash !== '' ||
+    hostUrl.username !== '' ||
+    hostUrl.password !== '' ||
+    hostHeader.includes('/')
+  ) {
+    return { ok: false, reason: 'Encabezado Host inválido' };
+  }
+  if (isLoopbackAddress(req.socket?.localAddress) && !isLoopbackHostname(hostUrl.hostname)) {
+    return { ok: false, reason: 'Host no permitido para este servidor local' };
+  }
+
   const rawFetchSite = req.headers['sec-fetch-site'];
   if (rawFetchSite !== undefined) {
     if (typeof rawFetchSite !== 'string') {
@@ -125,27 +174,7 @@ function validateOriginAndFetchSite(
     ) {
       return { ok: false, reason: 'Formato de encabezado Origin inválido' };
     }
-    const rawHost = req.headers.host;
-    if (typeof rawHost !== 'string' || !rawHost.trim()) {
-      return { ok: false, reason: 'Encabezado Host requerido' };
-    }
-    const hostHeader = rawHost.trim();
-    let expectedUrl: URL;
-    try {
-      expectedUrl = new URL(`${originUrl.protocol}//${hostHeader}`);
-    } catch {
-      return { ok: false, reason: 'Encabezado Host inválido' };
-    }
-    if (
-      expectedUrl.pathname !== '/' ||
-      expectedUrl.search !== '' ||
-      expectedUrl.hash !== '' ||
-      expectedUrl.username !== '' ||
-      expectedUrl.password !== '' ||
-      hostHeader.includes('/')
-    ) {
-      return { ok: false, reason: 'Encabezado Host inválido' };
-    }
+    const expectedUrl = new URL(`${originUrl.protocol}//${hostHeader}`);
     if (originUrl.origin.toLowerCase() !== expectedUrl.origin.toLowerCase()) {
       return { ok: false, reason: 'Origen no permitido para este host local' };
     }
@@ -447,7 +476,7 @@ export async function buildServer(options: ServerOptions): Promise<FastifyInstan
           .slice(0, 120)
           .map((v) => ({
             ShortName: v.ShortName,
-            FriendlyName: `${v.ShortName} (${v.Gender})`,
+            FriendlyName: v.Gender ? `${v.ShortName} (${v.Gender})` : v.ShortName,
             Locale: v.Locale,
           }));
         if (cachedVoices.length > 0) {

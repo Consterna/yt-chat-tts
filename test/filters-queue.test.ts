@@ -442,7 +442,8 @@ describe('MessageFilterPipeline', () => {
       ),
     ).toBe('Maria, Miembro desde hace 6 meses');
 
-    // gift_membership starting with @authorName avoids duplicate author and spoken @
+    // gift_membership starting with @authorName avoids duplicate author and spoken @,
+    // while short handles that only partially prefix a verb ("@Reg" vs "Regaló") preserve author
     expect(
       formatSpokenText(
         makeEvent({ authorName: '@Pedro', kind: 'gift_membership' }),
@@ -450,6 +451,13 @@ describe('MessageFilterPipeline', () => {
         defaultTts,
       ),
     ).toBe('Pedro regaló 5 membresías');
+    expect(
+      formatSpokenText(
+        makeEvent({ authorName: '@Reg', kind: 'gift_membership' }),
+        'Regaló 5 membresías',
+        defaultTts,
+      ),
+    ).toBe('Reg: Regaló 5 membresías');
 
     // Punctuation-only text returns empty string (protects speakTestMessage from 0.00s WAVs)
     expect(formatSpokenText(makeEvent({ authorName: 'Prueba' }), '!!!', defaultTts)).toBe('');

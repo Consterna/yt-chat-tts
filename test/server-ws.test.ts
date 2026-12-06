@@ -623,6 +623,73 @@ describe('Server + Runtime + OBS integration', () => {
         },
       });
       expect(badContentLengthNoCt.statusCode).toBe(415);
+
+      // 5) DNS rebinding protection: foreign Host on loopback rejected even with matching Origin and same-origin Sec-Fetch-Site
+      const rebindWsHandshake = await new Promise<string>((resolve, reject) => {
+        const sock = net.createConnection({ port, host: '127.0.0.1' }, () => {
+          sock.write(
+            'GET /ws?role=player HTTP/1.1\r\n' +
+              `Host: rebind.evil.example:${port}\r\n` +
+              `Origin: http://rebind.evil.example:${port}\r\n` +
+              'Sec-Fetch-Site: same-origin\r\n' +
+              'Upgrade: websocket\r\n' +
+              'Connection: Upgrade\r\n' +
+              'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n' +
+              'Sec-WebSocket-Version: 13\r\n\r\n',
+          );
+        });
+        sock.once('data', (chunk) => {
+          const text = chunk.toString('utf8');
+          sock.destroy();
+          resolve(text);
+        });
+        sock.once('error', (err) => {
+          sock.destroy();
+          reject(err);
+        });
+      });
+      expect(rebindWsHandshake).toContain('403 Forbidden');
+
+      const rebindPatch = await h.app.inject({
+        method: 'PATCH',
+        url: '/api/config',
+        headers: {
+          host: `rebind.evil.example:${port}`,
+          origin: `http://rebind.evil.example:${port}`,
+          'sec-fetch-site': 'same-origin',
+          'content-type': 'application/json',
+        },
+        payload: JSON.stringify({ tts: { volume: 0.1 } }),
+      });
+      expect(rebindPatch.statusCode).toBe(403);
+
+      const rebindControl = await h.app.inject({
+        method: 'POST',
+        url: '/api/control/skip',
+        headers: {
+          host: `rebind.evil.example:${port}`,
+          origin: `http://rebind.evil.example:${port}`,
+          'sec-fetch-site': 'same-origin',
+          'content-type': 'application/json',
+        },
+        payload: '{}',
+      });
+      expect(rebindControl.statusCode).toBe(403);
+
+      // Legitimate localhost loopback Host + matching Origin succeeds
+      const localhostPatch = await h.app.inject({
+        method: 'PATCH',
+        url: '/api/config',
+        headers: {
+          host: `localhost:${port}`,
+          origin: `http://localhost:${port}`,
+          'sec-fetch-site': 'same-origin',
+          'content-type': 'application/json',
+        },
+        payload: JSON.stringify({ filters: { ignoreOwner: false } }),
+      });
+      expect(localhostPatch.statusCode).toBe(200);
+      expect(localhostPatch.json().filters.ignoreOwner).toBe(false);
     } finally {
       await h.app.close();
       await h.runtime.stop();

@@ -278,10 +278,14 @@ export function formatSpokenText(
     }
     const template = tts.giftMembershipTemplate || '{author}: {text}';
     const cleanedBody = spokenBody.replace(/^@+/, '').trim();
-    if (
-      template === '{author}: {text}' &&
-      normalizeForWordMatch(cleanedBody).startsWith(normalizeForWordMatch(spokenAuthor))
-    ) {
+    const normBody = normalizeForWordMatch(cleanedBody);
+    const normAuthor = normalizeForWordMatch(spokenAuthor);
+    const charAfterAuthor = normBody.slice(normAuthor.length, normAuthor.length + 1);
+    const authorPrefixMatches =
+      Boolean(normAuthor) &&
+      normBody.startsWith(normAuthor) &&
+      (charAfterAuthor === '' || /[\s,:;!?-]/.test(charAfterAuthor));
+    if (template === '{author}: {text}' && authorPrefixMatches) {
       return cleanedBody;
     }
     return renderTemplate(

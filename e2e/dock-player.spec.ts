@@ -235,4 +235,77 @@ test.describe('YT Chat TTS Dock & Player E2E', () => {
 
     await context.close();
   });
+
+  test('toggles #chk-ignore-owner in /dock, protects dirty state, persists across reload, and still allows test speech', async ({
+    browser,
+  }) => {
+    const context = await browser.newContext();
+    const consoleErrors: string[] = [];
+    const failedResponses: string[] = [];
+
+    const dockPage = await context.newPage();
+    dockPage.on('pageerror', (err) => consoleErrors.push(`dock pageerror: ${err.message}`));
+    dockPage.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(`dock console: ${msg.text()}`);
+    });
+    dockPage.on('response', (res) => {
+      if (res.status() >= 400) failedResponses.push(`${res.status()} ${res.url()}`);
+    });
+
+    await dockPage.goto('/dock');
+    await expect(dockPage.locator('#pill-source')).toContainText('mock: connected');
+
+    await dockPage.locator('#heading-settings').click();
+    const chkIgnoreOwner = dockPage.locator('#chk-ignore-owner');
+    await expect(chkIgnoreOwner).toBeVisible();
+    await expect(chkIgnoreOwner).not.toBeChecked();
+
+    // Mark #chk-ignore-owner dirty and confirm an external WS snapshot does NOT clobber the unsaved toggle
+    await chkIgnoreOwner.check();
+    const externalPatch = await dockPage.request.patch('/api/config', {
+      data: { tts: { speakAuthor: true } },
+    });
+    expect(externalPatch.ok()).toBe(true);
+    await expect(dockPage.locator('#chk-speak-author')).toBeChecked({ timeout: 5_000 });
+    await expect(chkIgnoreOwner).toBeChecked();
+
+    // Save settings and verify backend persistence in /api/state
+    await dockPage.locator('#btn-save-settings').click();
+    await expect(dockPage.locator('#toast-message')).toContainText('Configuración guardada');
+
+    const stateEnabled = await (await dockPage.request.get('/api/state')).json();
+    expect(stateEnabled.config.filters.ignoreOwner).toBe(true);
+
+    // Reload /dock and confirm #chk-ignore-owner stays checked from persisted server state
+    await dockPage.reload();
+    await expect(dockPage.locator('#pill-source')).toContainText('mock: connected');
+    await dockPage.locator('#heading-settings').click();
+    await expect(chkIgnoreOwner).toBeChecked();
+
+    // Local "Probar voz" (isOwner: true) must still enqueue/render even when ignoreOwner is enabled
+    const ownerTestPhrase = 'Prueba local con ignoreOwner activo';
+    await dockPage.locator('#test-text-input').fill(ownerTestPhrase);
+    await dockPage.locator('#btn-test-speech').click();
+    await expect(dockPage.locator('#feed-list')).toContainText(ownerTestPhrase, {
+      timeout: 10_000,
+    });
+
+    // Uncheck #chk-ignore-owner, save, reload, and verify it persists back to false
+    await chkIgnoreOwner.uncheck();
+    await dockPage.locator('#btn-save-settings').click();
+    await expect(dockPage.locator('#toast-message')).toContainText('Configuración guardada');
+
+    const stateDisabled = await (await dockPage.request.get('/api/state')).json();
+    expect(stateDisabled.config.filters.ignoreOwner).toBe(false);
+
+    await dockPage.reload();
+    await expect(dockPage.locator('#pill-source')).toContainText('mock: connected');
+    await dockPage.locator('#heading-settings').click();
+    await expect(chkIgnoreOwner).not.toBeChecked();
+
+    expect(consoleErrors).toEqual([]);
+    expect(failedResponses).toEqual([]);
+
+    await context.close();
+  });
 });
