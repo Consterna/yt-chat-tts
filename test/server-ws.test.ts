@@ -865,6 +865,21 @@ describe('Server + Runtime + OBS integration', () => {
       const thirdVoicesRes = await h.app.inject({ method: 'GET', url: '/api/voices' });
       expect(thirdVoicesRes.statusCode).toBe(200);
       expect(voiceCalls).toBe(2);
+
+      // POST /api/control/reconnect_source succeeds
+      const reconnectRes = await h.app.inject({
+        method: 'POST',
+        url: '/api/control/reconnect_source',
+        headers: {
+          host: `[::1]:${port}`,
+          origin: `http://[::1]:${port}`,
+          'sec-fetch-site': 'same-origin',
+          'content-type': 'application/json',
+        },
+        payload: '{}',
+      });
+      expect(reconnectRes.statusCode).toBe(200);
+      expect(reconnectRes.json()).toEqual({ ok: true });
     } finally {
       await h.app.close();
       await h.runtime.stop();

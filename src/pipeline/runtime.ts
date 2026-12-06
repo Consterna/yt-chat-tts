@@ -387,6 +387,9 @@ export class RuntimeController {
       case 'clear_queue':
         this.clearQueue();
         break;
+      case 'reconnect_source':
+        await this.reconnectSource();
+        break;
       case 'toggle_stream_audio':
         await this.setStreamAudio(!this.obsBridge.isStreamAudioEnabled());
         break;
@@ -403,6 +406,27 @@ export class RuntimeController {
         await this.handleMuteUser(msg.authorName, msg.authorId);
         break;
     }
+  }
+
+  async reconnectSource(): Promise<void> {
+    if (this.stopped) {
+      return;
+    }
+    const { target, sourceMode, sourceEpoch } = await this.runWithConfigMutex(async () => ({
+      target: this.config.target,
+      sourceMode: this.config.sourceMode,
+      sourceEpoch: ++this.sourceDesiredEpoch,
+    }));
+    if (this.stopped || sourceEpoch !== this.sourceDesiredEpoch) {
+      return;
+    }
+    await this.chatSource.stop().catch(() => undefined);
+    await this.runWithSourceMutex(async () => {
+      if (this.stopped || sourceEpoch !== this.sourceDesiredEpoch) {
+        return;
+      }
+      await this.startChatSource(target, sourceMode);
+    });
   }
 
   async speakTestMessage(text: string): Promise<void> {
@@ -788,14 +812,15 @@ export class RuntimeController {
           });
         }
       });
+      const obsConnected = this.obsBridge.isConnected();
       this.broadcast({
         type: 'obs_status',
         payload: {
-          connected: this.obsBridge.isConnected(),
+          connected: obsConnected,
           streamAudio: actualStreamAudio,
         },
       });
-      if (applied || !this.obsBridge.isConnected()) {
+      if (applied) {
         this.broadcast({
           type: 'toast',
           payload: {
@@ -803,6 +828,16 @@ export class RuntimeController {
             message: actualStreamAudio
               ? 'Audio de TTS habilitado también en el directo (OBS Monitor & Output)'
               : 'Audio de TTS privado solo en audífonos (OBS Monitor Only)',
+          },
+        });
+      } else if (!obsConnected) {
+        this.broadcast({
+          type: 'toast',
+          payload: {
+            level: 'info',
+            message: actualStreamAudio
+              ? 'Preferencia guardada: Enviar al directo (se aplicará al conectar OBS)'
+              : 'Preferencia guardada: Solo audífonos (se aplicará al conectar OBS)',
           },
         });
       }
@@ -1123,6 +1158,7 @@ export class RuntimeController {
         this.completePlayback(itemId, true, 'tiempo límite de reproducción alcanzado');
       }
     }, this.playbackWatchdogMs);
+    this.watchdogTimer.unref?.();
   }
 
   private clearWatchdog(): void {

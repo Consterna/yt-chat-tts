@@ -439,6 +439,8 @@ describe('WebSocket message schemas', () => {
       type: 'mute_user',
     });
     expect(invalidMissingName.success).toBe(false);
+
+    expect(WsClientMessageSchema.safeParse({ type: 'reconnect_source' }).success).toBe(true);
   });
 
   it('validates OBS_WS_URL in env defaults and rejects non-ws URLs in schema', () => {

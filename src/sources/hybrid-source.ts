@@ -433,7 +433,7 @@ export class HybridChatSource {
 
     const delayMs = Math.min(
       this.maxBackoffMs,
-      this.baseBackoffMs * 2 ** Math.max(0, this.consecutiveFailures - 1),
+      this.baseBackoffMs * 2 ** Math.min(Math.max(0, this.consecutiveFailures - 1), 20),
     );
     this.publishStatus({
       ...this.status,

@@ -308,4 +308,122 @@ test.describe('YT Chat TTS Dock & Player E2E', () => {
 
     await context.close();
   });
+
+  test('verifies P1 daily-use ergonomics: active speaker bar, duplicate /player warning, overlay mode, OBS signal input, localized feed, and same-target reconnect', async ({
+    browser,
+  }) => {
+    const context = await browser.newContext();
+    const consoleErrors: string[] = [];
+    const failedResponses: string[] = [];
+
+    const dockPage = await context.newPage();
+    dockPage.on('pageerror', (err) => consoleErrors.push(`dock pageerror: ${err.message}`));
+    dockPage.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(`dock console: ${msg.text()}`);
+    });
+    dockPage.on('response', (res) => {
+      if (res.status() >= 400) failedResponses.push(`${res.status()} ${res.url()}`);
+    });
+
+    await dockPage.goto('/dock');
+    await expect(dockPage.locator('#pill-source')).toContainText('mock: connected');
+    await expect(dockPage.locator('#player-missing-banner')).toBeVisible();
+    await expect(dockPage.locator('#player-duplicate-banner')).toBeHidden();
+
+    // Open primary /player -> missing banner hides, duplicate banner stays hidden
+    const player1 = await context.newPage();
+    player1.on('pageerror', (err) => consoleErrors.push(`p1 pageerror: ${err.message}`));
+    player1.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(`p1 console: ${msg.text()}`);
+    });
+    await player1.goto('/player');
+    await expect(dockPage.locator('#player-missing-banner')).toBeHidden({ timeout: 5_000 });
+    await expect(dockPage.locator('#player-duplicate-banner')).toBeHidden();
+
+    // Verify obsSourceVisibleChanged hides and restores #now-playing-card cleanly
+    await player1.evaluate(() => {
+      (globalThis as any).dispatchEvent(
+        new (globalThis as any).CustomEvent('obsSourceVisibleChanged', {
+          detail: { visible: false },
+        }),
+      );
+    });
+    await expect(player1.locator('#now-playing-card')).toBeHidden();
+    await player1.evaluate(() => {
+      (globalThis as any).dispatchEvent(
+        new (globalThis as any).CustomEvent('obsSourceVisibleChanged', {
+          detail: { visible: true },
+        }),
+      );
+    });
+    await expect(player1.locator('#now-playing-card')).toBeVisible();
+
+    // Open second /player in OBS ?overlay=1 mode -> duplicate echo warning appears & overlay hides chrome when idle
+    const player2 = await context.newPage();
+    player2.on('pageerror', (err) => consoleErrors.push(`p2 pageerror: ${err.message}`));
+    player2.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(`p2 console: ${msg.text()}`);
+    });
+    await player2.goto('/player?overlay=1');
+    await expect(dockPage.locator('#player-duplicate-banner')).toBeVisible({ timeout: 5_000 });
+    await expect(dockPage.locator('#player-duplicate-text')).toContainText('2 reproductores');
+    await expect(player2.locator('.top-bar')).toBeHidden();
+
+    // Close duplicate /player -> duplicate banner hides reactively
+    await player2.close();
+    await expect(dockPage.locator('#player-duplicate-banner')).toBeHidden({ timeout: 5_000 });
+
+    // Trigger active speech and confirm #dock-now-playing shows active state and clears cleanly on Skip
+    await dockPage.locator('#btn-clear').click();
+    await dockPage
+      .locator('#test-text-input')
+      .fill(
+        'Prueba suficientemente larga para verificar la tarjeta leyendo ahora en el dock de control',
+      );
+    await dockPage.locator('#btn-test-speech').click();
+    await expect(dockPage.locator('#dock-now-playing')).toHaveAttribute('data-active', 'true', {
+      timeout: 10_000,
+    });
+    await expect(dockPage.locator('#dock-now-author')).toContainText('Leyendo ahora:');
+    await dockPage.locator('#btn-skip').click();
+    await expect(dockPage.locator('#dock-now-playing')).toHaveAttribute('data-active', 'false', {
+      timeout: 5_000,
+    });
+
+    // Feed status tags should be localized to Spanish (e.g. Omitido / Filtrado / En cola / Leído)
+    await expect(dockPage.locator('#feed-list .msg-meta').first()).toContainText(
+      /Omitido|Filtrado|En cola|Leído/,
+    );
+
+    // Clicking "Guardar y Conectar" with the same target & mode must trigger reconnect_source
+    await dockPage.locator('#btn-connect').click();
+    await expect(dockPage.locator('#toast-message')).toContainText('Reconectando');
+
+    // Configure OBS Signal Source Name in /dock settings and confirm persistence
+    await dockPage.locator('#heading-settings').click();
+    await expect(dockPage.locator('#obs-signal-name-input')).toBeVisible();
+    await dockPage.locator('#obs-signal-name-input').fill('Mi Señal Hotkeys');
+    await dockPage.locator('#btn-save-settings').click();
+    await expect(dockPage.locator('#toast-message')).toContainText('Configuración guardada');
+
+    const stateAfterSignal = await (await dockPage.request.get('/api/state')).json();
+    expect(stateAfterSignal.config.obs.signalInputName).toBe('Mi Señal Hotkeys');
+
+    // WCAG AA check on /dock with active new controls & 380px width overflow check
+    const axeRes = await new AxeBuilder({ page: dockPage }).analyze();
+    expect(axeRes.violations).toEqual([]);
+
+    await dockPage.setViewportSize({ width: 380, height: 760 });
+    const overflow = await dockPage.evaluate(() => ({
+      scrollWidth: (globalThis as any).document.documentElement.scrollWidth as number,
+      innerWidth: (globalThis as any).innerWidth as number,
+    }));
+    expect(overflow.scrollWidth).toBeLessThanOrEqual(overflow.innerWidth);
+
+    expect(consoleErrors).toEqual([]);
+    expect(failedResponses).toEqual([]);
+
+    await player1.close();
+    await context.close();
+  });
 });

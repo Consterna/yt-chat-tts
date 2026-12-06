@@ -12,7 +12,9 @@ import { HybridChatSource } from '../src/sources/hybrid-source.js';
 import {
   extractSafeText,
   InnerTubeSource,
+  installSafeSmoothedQueue,
   resetYoutubeiCache,
+  SafeSmoothedQueue,
 } from '../src/sources/innertube-source.js';
 import {
   extractYouTubeTarget,
@@ -1311,6 +1313,141 @@ describe('InnerTubeSource', () => {
     expect(timeoutErrors[0]!.message).toMatch(/respuesta inicial/i);
     expect(hungStopped).toBe(true);
     await hungSource.stop();
+  });
+
+  it('replaces LiveChat smoothed_queue with SafeSmoothedQueue to eliminate TimeoutNaNWarning and suppress post-stop enqueues', async () => {
+    const warnings: Error[] = [];
+    const onWarning = (w: Error) => {
+      warnings.push(w);
+    };
+    process.on('warning', onWarning);
+
+    try {
+      // 1) Direct SafeSmoothedQueue edge cases: empty group, 0ms delta bursts, multi-group batching, and running=false guard
+      let running = true;
+      let fixedNow = 1_700_000_000_000;
+      const batches: unknown[][] = [];
+      const queue = new SafeSmoothedQueue({
+        isRunning: () => running,
+        nowFn: () => fixedNow,
+      });
+      queue.callback = (actions) => {
+        batches.push(actions);
+      };
+
+      // First batch (estimatedUpdateInterval is null) with empty array -> must still invoke callback([]) without NaN timer
+      queue.enqueueActionGroup([]);
+      await expect.poll(() => batches.length).toBe(1);
+      expect(batches[0]).toEqual([]);
+      expect(queue.next_update_id).toBeNull();
+
+      // Same-millisecond burst (0ms delta -> estimated interval clamped >= 80ms) with multiple queued groups
+      queue.enqueueActionGroup(['a1']);
+      queue.enqueueActionGroup(['a2', 'a3']);
+      await expect.poll(() => batches.flat().length, { timeout: 2_000 }).toBe(3);
+      expect(batches.flat()).toEqual(['a1', 'a2', 'a3']);
+      expect(queue.next_update_id).toBeNull();
+
+      // Post-stop suppression: when running becomes false, late enqueues are ignored cleanly
+      running = false;
+      fixedNow += 100;
+      queue.enqueueActionGroup(['late-zombie']);
+      await new Promise((r) => setTimeout(r, 30));
+      expect(batches.flat()).not.toContain('late-zombie');
+      queue.clear();
+
+      // 2) InnerTubeSource installs SafeSmoothedQueue onto chat before chat.start() and guards post-stop Node EventEmitter errors
+      let originalCleared = false;
+      const deliveredViaQueue: unknown[][] = [];
+      const chatEmitter = new EventEmitter();
+      const fakeChat: any = Object.assign(chatEmitter, {
+        is_replay: false,
+        running: false,
+        smoothed_queue: {
+          callback: (actions: unknown[]) => {
+            deliveredViaQueue.push(actions);
+          },
+          clear: () => {
+            originalCleared = true;
+          },
+          enqueueActionGroup: () => {
+            throw new Error('Original buggy SmoothedQueue should have been replaced');
+          },
+        },
+        start() {
+          fakeChat.running = true;
+          chatEmitter.emit('start', { header: { view_selector: { sub_menu_items: [] } } });
+          // Poll 1: empty actions (triggers callback([]) which schedules next poll in real LiveChat)
+          fakeChat.smoothed_queue.enqueueActionGroup([]);
+        },
+        stop() {
+          fakeChat.running = false;
+          fakeChat.smoothed_queue.clear();
+        },
+      });
+
+      const source = new InnerTubeSource({
+        youtubeiLoader: async () =>
+          ({
+            Innertube: {
+              create: async () => ({
+                getInfo: async () => ({
+                  basic_info: { is_live: true },
+                  getLiveChat: () => fakeChat,
+                }),
+              }),
+            },
+            YTNodes: {},
+          }) as any,
+      });
+
+      await source.start('dQw4w9WgXcQ', {
+        onEvent: () => {},
+        onStatus: () => {},
+      });
+
+      expect(originalCleared).toBe(true);
+      expect(fakeChat.smoothed_queue).toBeInstanceOf(SafeSmoothedQueue);
+      await expect.poll(() => deliveredViaQueue.length, { timeout: 2_000 }).toBe(1);
+      expect(deliveredViaQueue[0]).toEqual([]);
+
+      // Poll 2: live action arrives after initial empty poll -> delivered cleanly without NaN timer
+      fakeChat.smoothed_queue.enqueueActionGroup(['live-action-1']);
+      await expect.poll(() => deliveredViaQueue.length, { timeout: 2_000 }).toBe(2);
+      expect(deliveredViaQueue[1]).toEqual(['live-action-1']);
+
+      await source.stop();
+      // Late 'error' emitted on a Node EventEmitter liveChat after stop() must NOT throw unhandled error
+      expect(() => chatEmitter.emit('error', new Error('late network error'))).not.toThrow();
+
+      // Verify installSafeSmoothedQueue is idempotent and ignores chats without smoothed_queue
+      expect(installSafeSmoothedQueue(fakeChat)).toBe(fakeChat.smoothed_queue);
+      expect(installSafeSmoothedQueue(null)).toBeNull();
+      expect(installSafeSmoothedQueue({})).toBeNull();
+
+      // Re-entrant enqueue inside callback must not overwrite or leak timers
+      let reentrantSeen = 0;
+      const reentrantQueue = new SafeSmoothedQueue();
+      reentrantQueue.callback = (actions) => {
+        reentrantSeen += actions.length;
+        if (reentrantSeen === 1) {
+          reentrantQueue.enqueueActionGroup(['r2']);
+        }
+      };
+      reentrantQueue.enqueueActionGroup(['r1']);
+      await expect.poll(() => reentrantSeen, { timeout: 1_000 }).toBe(2);
+      expect(reentrantQueue.next_update_id).toBeNull();
+      reentrantQueue.clear();
+
+      // Give Node warning delivery a tick to flush
+      await new Promise((r) => setTimeout(r, 20));
+      const nanWarnings = warnings.filter(
+        (w) => w.name === 'TimeoutNaNWarning' || /NaN/i.test(w.message),
+      );
+      expect(nanWarnings).toEqual([]);
+    } finally {
+      process.off('warning', onWarning);
+    }
   });
 });
 

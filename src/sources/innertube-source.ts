@@ -140,6 +140,182 @@ function toIsoTimestamp(usec: string | number | undefined, fallbackMs: number): 
   return new Date(safeFallback).toISOString();
 }
 
+export interface SafeSmoothedQueueOptions {
+  isRunning?: () => boolean;
+  nowFn?: () => number;
+}
+
+function flattenActionGroups(queue: unknown[]): unknown[] {
+  const nodes: unknown[] = [];
+  for (const group of queue) {
+    if (Array.isArray(group)) {
+      for (const node of group) {
+        nodes.push(node);
+      }
+    } else if (group !== null && group !== undefined) {
+      nodes.push(group);
+    }
+  }
+  return nodes;
+}
+
+/**
+ * Drop-in replacement for youtubei.js's SmoothedQueue that avoids dividing by
+ * zero (`null / 0 -> NaN`) and passing `NaN` to `setTimeout` (`TimeoutNaNWarning`),
+ * avoids idle redundant timers, and drops late enqueues after `chat.stop()`.
+ */
+export class SafeSmoothedQueue {
+  private readonly isRunning?: () => boolean;
+  private readonly nowFn: () => number;
+  private cb: ((actions: unknown[]) => unknown) | null = null;
+  private actionQueue: unknown[] = [];
+  private pollIntervals: number[] = [];
+  private lastUpdateTime: number | null = null;
+  private estimatedUpdateInterval: number | null = null;
+  private nextUpdateTimer: ReturnType<typeof setTimeout> | null = null;
+
+  constructor(options: SafeSmoothedQueueOptions = {}) {
+    this.isRunning = options.isRunning;
+    this.nowFn = options.nowFn ?? Date.now;
+  }
+
+  get callback(): ((actions: unknown[]) => unknown) | null {
+    return this.cb;
+  }
+
+  set callback(cb: ((actions: unknown[]) => unknown) | null) {
+    this.cb = cb;
+  }
+
+  get action_queue(): unknown[] {
+    return this.actionQueue;
+  }
+
+  get estimated_update_interval(): number | null {
+    return this.estimatedUpdateInterval;
+  }
+
+  get last_update_time(): number | null {
+    return this.lastUpdateTime;
+  }
+
+  get next_update_id(): ReturnType<typeof setTimeout> | null {
+    return this.nextUpdateTimer;
+  }
+
+  enqueueActionGroup(group: unknown): void {
+    if (this.isRunning && !this.isRunning()) {
+      return;
+    }
+
+    const now = this.nowFn();
+    if (this.lastUpdateTime !== null) {
+      const interval = Math.max(0, now - this.lastUpdateTime);
+      this.pollIntervals.push(interval);
+      if (this.pollIntervals.length > 5) {
+        this.pollIntervals.shift();
+      }
+      this.estimatedUpdateInterval = Math.max(80, ...this.pollIntervals);
+    }
+    this.lastUpdateTime = now;
+    this.actionQueue.push(group);
+
+    if (this.nextUpdateTimer === null) {
+      const timer = setTimeout(() => {
+        this.emitSmoothedActions();
+      }, 0);
+      timer.unref?.();
+      this.nextUpdateTimer = timer;
+    }
+  }
+
+  emitSmoothedActions(): void {
+    this.nextUpdateTimer = null;
+    if ((this.isRunning && !this.isRunning()) || this.actionQueue.length === 0) {
+      return;
+    }
+
+    const baseInterval =
+      this.estimatedUpdateInterval !== null && Number.isFinite(this.estimatedUpdateInterval)
+        ? this.estimatedUpdateInterval
+        : 10_000;
+    const elapsed =
+      this.lastUpdateTime !== null ? Math.max(0, this.nowFn() - this.lastUpdateTime) : 0;
+    const remainingMs = Math.max(80, baseInterval - elapsed);
+    const slots = remainingMs / 80;
+    const batchSize =
+      this.actionQueue.length < slots ? 1 : Math.max(1, Math.ceil(this.actionQueue.length / slots));
+
+    const actions = flattenActionGroups(this.actionQueue.splice(0, batchSize));
+    if (this.cb) {
+      try {
+        void Promise.resolve(this.cb(actions)).catch(() => undefined);
+      } catch {
+        // Ignore synchronous callback errors; LiveChat emits errors via its own listener
+      }
+    }
+
+    if (
+      this.nextUpdateTimer === null &&
+      this.actionQueue.length > 0 &&
+      (!this.isRunning || this.isRunning())
+    ) {
+      let nextDelay = 80;
+      if (batchSize === 1) {
+        const raw = (baseInterval / this.actionQueue.length) * (Math.random() + 0.5);
+        nextDelay = Number.isFinite(raw) ? Math.min(1_000, Math.max(80, Math.round(raw))) : 80;
+      }
+      const timer = setTimeout(() => {
+        this.emitSmoothedActions();
+      }, nextDelay);
+      timer.unref?.();
+      this.nextUpdateTimer = timer;
+    }
+  }
+
+  clear(): void {
+    if (this.nextUpdateTimer !== null) {
+      clearTimeout(this.nextUpdateTimer);
+      this.nextUpdateTimer = null;
+    }
+    this.actionQueue = [];
+    this.pollIntervals = [];
+    this.lastUpdateTime = null;
+    this.estimatedUpdateInterval = null;
+  }
+}
+
+export function installSafeSmoothedQueue(chat: unknown): SafeSmoothedQueue | null {
+  if (!chat || typeof chat !== 'object') {
+    return null;
+  }
+  const candidate = chat as {
+    smoothed_queue?: {
+      callback?: ((actions: unknown[]) => unknown) | null;
+      clear?: () => void;
+    };
+    running?: boolean;
+  };
+  const original = candidate.smoothed_queue;
+  if (original instanceof SafeSmoothedQueue) {
+    return original;
+  }
+  if (!original || typeof original.callback !== 'function') {
+    return null;
+  }
+  const safeQueue = new SafeSmoothedQueue({
+    isRunning: () => candidate.running !== false,
+  });
+  safeQueue.callback = original.callback;
+  try {
+    original.clear?.();
+  } catch {
+    // Ignore cleanup errors on original queue
+  }
+  candidate.smoothed_queue = safeQueue;
+  return safeQueue;
+}
+
 export interface InnerTubeSourceOptions {
   backlogGraceMs?: number;
   connectTimeoutMs?: number;
@@ -192,6 +368,7 @@ function awaitWithAbort<T>(
         cleanup();
         reject(new Error(timeoutMessage));
       }, timeoutMs);
+      timer.unref?.();
     }
 
     promise.then(
@@ -375,6 +552,7 @@ export class InnerTubeSource implements ChatSource {
           `El video ${videoId} es una repetición (VOD replay), no un directo en vivo`,
         );
       }
+      installSafeSmoothedQueue(chat);
       this.liveChat = chat;
 
       let hasConnected = false;
@@ -485,6 +663,7 @@ export class InnerTubeSource implements ChatSource {
             this.liveChat = null;
             try {
               chat.removeAllListeners();
+              chat.on?.('error', () => undefined);
               chat.stop();
             } catch {
               // Ignore teardown failures
@@ -535,6 +714,7 @@ export class InnerTubeSource implements ChatSource {
     if (this.liveChat) {
       try {
         this.liveChat.removeAllListeners();
+        this.liveChat.on?.('error', () => undefined);
         this.liveChat.stop();
       } catch {
         // Ignore teardown failures

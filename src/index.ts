@@ -16,8 +16,11 @@ function loadDotEnvIfPresent(): void {
   }
   try {
     process.loadEnvFile(envPath);
-  } catch {
-    // Ignore malformed .env file
+  } catch (err) {
+    console.warn(
+      'Advertencia: no se pudo cargar el archivo .env:',
+      err instanceof Error ? err.message : err,
+    );
   }
 }
 

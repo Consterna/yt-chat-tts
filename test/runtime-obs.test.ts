@@ -1071,4 +1071,96 @@ describe('ObsBridge epoch/seq, monitor sync, and exponential backoff', () => {
 
     await runtime.stop();
   });
+
+  it('reconnects chat source on reconnect_source even when target is unchanged, reports honest offline OBS toast, and avoids duplicate SetInputAudioMonitorType', async () => {
+    const sourceLog: string[] = [];
+    const fakeSource: ChatSource = {
+      name: 'mock',
+      async start(target) {
+        sourceLog.push(`start:${target}`);
+      },
+      async stop() {
+        sourceLog.push('stop');
+      },
+    };
+
+    const configStore = new ConfigStore({
+      dbPath: ':memory:',
+      envDefaults: {
+        target: '@SameChannel',
+        sourceMode: 'mock',
+        obs: { enabled: false },
+      },
+    });
+    const runtime = new RuntimeController({
+      configStore,
+      chatSource: new HybridChatSource({ mockFactory: () => fakeSource }),
+      ttsManager: new TtsManager({
+        edgeProvider: {
+          name: 'edge',
+          synthesize: async () => ({
+            buffer: Buffer.from('x'),
+            mimeType: 'audio/mpeg',
+            provider: 'edge',
+          }),
+        },
+      }),
+      obsBridge: new ObsBridge({ clientFactory: () => new MockObsClient() }),
+    });
+
+    const toasts: Array<{ level: string; message: string }> = [];
+    runtime.subscribe((msg) => {
+      if (msg.type === 'toast') {
+        toasts.push(msg.payload);
+      }
+    });
+
+    await runtime.start();
+    expect(sourceLog).toEqual(['start:@SameChannel']);
+
+    // reconnect_source must stop and restart the source even though target/mode did not change
+    await runtime.handleClientMessage({ type: 'reconnect_source' });
+    expect(sourceLog).toEqual(['start:@SameChannel', 'stop', 'start:@SameChannel']);
+
+    // Offline OBS toggle must report an honest saved-preference toast rather than claiming OBS switched live
+    await runtime.handleClientMessage({ type: 'toggle_stream_audio' });
+    expect(toasts.at(-1)?.message).toMatch(/se aplicará al conectar OBS/i);
+    expect(toasts.at(-1)?.message).not.toMatch(/OBS Monitor & Output/i);
+
+    await runtime.stop();
+
+    // ObsBridge syncMonitorTypeOnConnect must not call SetInputAudioMonitorType twice when Set itself rejects
+    const setAttempts: string[] = [];
+    const failingSetClient = new MockObsClient();
+    failingSetClient.monitorType = OBS_MONITOR_AND_OUTPUT;
+    const origCall = failingSetClient.call.bind(failingSetClient);
+    failingSetClient.call = async (type: string, data: any) => {
+      if (type === 'SetInputAudioMonitorType') {
+        setAttempts.push(data.monitorType);
+        throw new Error('Input has no audio monitor');
+      }
+      return origCall(type, data);
+    };
+
+    const obsLogs: string[] = [];
+    const bridge = new ObsBridge({ clientFactory: () => failingSetClient });
+    await bridge.start(
+      {
+        enabled: true,
+        url: 'ws://127.0.0.1:4455',
+        password: '',
+        playerInputName: 'Player',
+        signalInputName: 'Signal',
+        streamAudioEnabled: false,
+      },
+      {
+        onConnectionChange: () => {},
+        onHotkeyAction: () => {},
+        onLog: (_lvl, message) => obsLogs.push(message),
+      },
+    );
+    expect(setAttempts).toEqual([OBS_MONITOR_ONLY]);
+    expect(obsLogs.some((m) => m.includes('Input has no audio monitor'))).toBe(true);
+    await bridge.stop();
+  });
 });

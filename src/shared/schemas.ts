@@ -242,6 +242,7 @@ export const WsClientMessageSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('toggle_pause') }),
   z.object({ type: z.literal('skip'), itemId: z.string().optional() }),
   z.object({ type: z.literal('clear_queue') }),
+  z.object({ type: z.literal('reconnect_source') }),
   z.object({ type: z.literal('toggle_stream_audio') }),
   z.object({ type: z.literal('set_stream_audio'), enabled: z.boolean() }),
   z.object({ type: z.literal('playback_ended'), itemId: z.string() }),

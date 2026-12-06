@@ -18,6 +18,27 @@ const els = {
   toastClose: $('toast-close'),
 };
 
+function safeGetStorage(key) {
+  try {
+    return localStorage.getItem(key) || '';
+  } catch {
+    return '';
+  }
+}
+
+function safeSetStorage(key, value) {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // Ignore storage restriction errors in embedded/private contexts
+  }
+}
+
+const isOverlayMode = new URLSearchParams(location.search).get('overlay') === '1';
+if (isOverlayMode) {
+  document.body.classList.add('player-overlay');
+}
+
 let ws = null;
 let reconnectTimer = null;
 let toastTimer = null;
@@ -25,7 +46,8 @@ let currentSpeech = null;
 let activeAudioItemId = null;
 let pendingAutoplaySpeech = null;
 let playbackGen = 0;
-let selectedSinkId = localStorage.getItem('yt_chat_tts_sink_id') || '';
+let currentVolume = 1;
+let selectedSinkId = safeGetStorage('yt_chat_tts_sink_id');
 
 function hideToast() {
   if (toastTimer) {
@@ -121,6 +143,7 @@ async function playSpeech(speech) {
   }
 
   activeAudioItemId = speech.item.id;
+  els.audio.volume = currentVolume;
   els.audio.src = speech.audioUrl;
   try {
     await els.audio.play();
@@ -235,7 +258,7 @@ async function initSinkSelectorOutsideObs() {
 
 els.sinkSelect?.addEventListener('change', () => {
   selectedSinkId = els.sinkSelect.value;
-  localStorage.setItem('yt_chat_tts_sink_id', selectedSinkId);
+  safeSetStorage('yt_chat_tts_sink_id', selectedSinkId);
   void applySinkIdIfSupported();
 });
 
@@ -272,8 +295,11 @@ function connectWs() {
     switch (msg.type) {
       case 'snapshot': {
         const snap = msg.payload;
-        if (els.audio && typeof snap.config?.tts?.volume === 'number') {
-          els.audio.volume = Math.min(1, Math.max(0, snap.config.tts.volume));
+        if (typeof snap.config?.tts?.volume === 'number') {
+          currentVolume = Math.min(1, Math.max(0, snap.config.tts.volume));
+          if (els.audio) {
+            els.audio.volume = currentVolume;
+          }
         }
         updateRoutePill(snap.obsStreamAudio);
         if (

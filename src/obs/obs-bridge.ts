@@ -377,6 +377,7 @@ export class ObsBridge {
               cleanup();
               reject(new Error(`OBS WebSocket timeout tras ${this.connectTimeoutMs}ms`));
             }, this.connectTimeoutMs);
+            timeoutTimer.unref?.();
           });
         }
       });
@@ -432,29 +433,32 @@ export class ObsBridge {
     settings: ObsSettings,
   ): Promise<void> {
     const desiredType = this.streamAudio ? OBS_MONITOR_AND_OUTPUT : OBS_MONITOR_ONLY;
+    let shouldSet: boolean;
     try {
       const current = await client.call('GetInputAudioMonitorType', {
         inputName: settings.playerInputName,
       });
-      if (current?.monitorType !== desiredType) {
-        await client.call('SetInputAudioMonitorType', {
-          inputName: settings.playerInputName,
-          monitorType: desiredType,
-        });
-      }
+      shouldSet = current?.monitorType !== desiredType;
     } catch {
-      try {
-        await client.call('SetInputAudioMonitorType', {
-          inputName: settings.playerInputName,
-          monitorType: desiredType,
-        });
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        this.callbacks?.onLog?.(
-          'warn',
-          `OBS conectado, pero la fuente "${settings.playerInputName}" aún no existe o no tiene monitoreo: ${msg}`,
-        );
-      }
+      // Fall back to applying desired monitor type directly when GetInputAudioMonitorType fails
+      shouldSet = true;
+    }
+
+    if (!shouldSet) {
+      return;
+    }
+
+    try {
+      await client.call('SetInputAudioMonitorType', {
+        inputName: settings.playerInputName,
+        monitorType: desiredType,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.callbacks?.onLog?.(
+        'warn',
+        `OBS conectado, pero la fuente "${settings.playerInputName}" aún no existe o no tiene monitoreo: ${msg}`,
+      );
     }
   }
 
@@ -464,7 +468,7 @@ export class ObsBridge {
     }
     const delay = Math.min(
       this.maxReconnectMs,
-      this.baseReconnectMs * Math.pow(2, this.reconnectAttempts),
+      this.baseReconnectMs * 2 ** Math.min(this.reconnectAttempts, 20),
     );
     this.reconnectAttempts += 1;
     this.reconnectTimer = setTimeout(() => {

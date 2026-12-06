@@ -6,6 +6,8 @@ const els = {
   pillObs: $('pill-obs'),
   pillAudioRoute: $('pill-audio-route'),
   playerBanner: $('player-missing-banner'),
+  playerDuplicateBanner: $('player-duplicate-banner'),
+  playerDuplicateText: $('player-duplicate-text'),
   sourceForm: $('source-form'),
   targetInput: $('target-input'),
   sourceModeSelect: $('source-mode-select'),
@@ -14,6 +16,11 @@ const els = {
   btnSkip: $('btn-skip'),
   btnClear: $('btn-clear'),
   btnStreamAudio: $('btn-stream-audio'),
+  dockNowPlaying: $('dock-now-playing'),
+  dockNowAuthor: $('dock-now-author'),
+  dockNowMeta: $('dock-now-meta'),
+  dockNowText: $('dock-now-text'),
+  btnMuteCurrent: $('btn-mute-current'),
   testSpeechForm: $('test-speech-form'),
   testTextInput: $('test-text-input'),
   statReceived: $('stat-received'),
@@ -39,6 +46,7 @@ const els = {
   obsPasswordInput: $('obs-password-input'),
   chkObsClearPassword: $('chk-obs-clear-password'),
   obsPlayerNameInput: $('obs-player-name-input'),
+  obsSignalNameInput: $('obs-signal-name-input'),
   chkTtsEnabled: $('chk-tts-enabled'),
   chkSpeakAuthor: $('chk-speak-author'),
   chkStripUrls: $('chk-strip-urls'),
@@ -71,6 +79,7 @@ const SETTINGS_FORM_FIELD_IDS = [
   'obs-password-input',
   'chk-obs-clear-password',
   'obs-player-name-input',
+  'obs-signal-name-input',
   'chk-tts-enabled',
   'chk-speak-author',
   'chk-strip-urls',
@@ -89,6 +98,45 @@ let currentVoice = 'es-CO-GonzaloNeural';
 let currentBlockedUsers = [];
 let currentTtsEnabled = true;
 let currentIsPaused = false;
+let currentPlayerCount = 0;
+let currentServerTarget = '';
+let currentServerSourceMode = 'auto';
+let currentSpeech = null;
+let hasConnectedWsOnce = false;
+
+const FEED_STATUS_LABELS = {
+  queued: 'En cola',
+  spoken: 'Leído',
+  filtered: 'Filtrado',
+  dropped: 'Omitido',
+  error: 'Error',
+  deduplicated: 'Duplicado',
+};
+
+const FEED_REASON_LABELS = {
+  blocked_user: 'usuario bloqueado',
+  blocked_word: 'palabra bloqueada',
+  bot_command: 'comando !',
+  cooldown: 'cooldown',
+  owner_ignored: 'propietario',
+  members_only: 'solo miembros',
+  moderator_deleted: 'moderado',
+  empty_after_sanitize: 'vacío',
+  tts_disabled: 'TTS desactivado',
+  skipped: 'saltado',
+  queue_cleared: 'cola vaciada',
+  queue_overflow: 'cola saturada',
+  queue_full: 'cola llena',
+};
+
+function formatFeedStatus(entry) {
+  const base = FEED_STATUS_LABELS[entry.status] ?? entry.status;
+  if (!entry.reason) {
+    return base;
+  }
+  const reasonLabel = FEED_REASON_LABELS[entry.reason] ?? entry.reason;
+  return `${base} (${reasonLabel})`;
+}
 
 function trackDirtyFields(ids) {
   for (const id of ids) {
@@ -185,15 +233,64 @@ async function sendControl(type, payload = {}) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
-    return res.ok;
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: 'Error al enviar control' }));
+      showToast('error', err.error ?? 'Error al enviar control');
+      return false;
+    }
+    return true;
   } catch {
+    showToast('error', 'No se pudo conectar con el servidor');
     return false;
   }
 }
 
 function renderPlayerBanner(playerCount) {
+  const count = Math.max(0, Number(playerCount) || 0);
+  currentPlayerCount = count;
   if (els.playerBanner) {
-    els.playerBanner.classList.toggle('hidden', Number(playerCount) > 0);
+    els.playerBanner.classList.toggle('hidden', count > 0);
+  }
+  if (els.playerDuplicateBanner) {
+    els.playerDuplicateBanner.classList.toggle('hidden', count <= 1);
+  }
+  if (els.playerDuplicateText && count > 1) {
+    els.playerDuplicateText.textContent = `Hay ${count} reproductores /player conectados simultáneamente (puede producir eco). Cierra las pestañas duplicadas y deja solo uno activo.`;
+  }
+}
+
+function renderDockNowPlaying(speech) {
+  currentSpeech = speech ?? null;
+  if (!els.dockNowPlaying || !els.dockNowAuthor || !els.dockNowMeta || !els.dockNowText) {
+    return;
+  }
+  if (!currentSpeech) {
+    els.dockNowPlaying.dataset.active = 'false';
+    els.dockNowPlaying.dataset.priority = 'normal';
+    els.dockNowAuthor.textContent = 'Leyendo ahora: En espera';
+    els.dockNowMeta.textContent = 'Sin reproducción activa';
+    els.dockNowText.textContent = 'Esperando mensajes del chat...';
+    els.btnMuteCurrent?.classList.add('hidden');
+    return;
+  }
+
+  const ev = currentSpeech.item.event;
+  els.dockNowPlaying.dataset.active = 'true';
+  els.dockNowPlaying.dataset.priority = ev.priority ?? 'normal';
+  els.dockNowAuthor.textContent = ev.amountDisplay
+    ? `Leyendo ahora: ${ev.authorName} (${ev.amountDisplay})`
+    : `Leyendo ahora: ${ev.authorName}`;
+  els.dockNowMeta.textContent = `Motor: ${String(currentSpeech.provider || 'tts').toUpperCase()}`;
+  els.dockNowText.textContent = currentSpeech.item.spokenText;
+
+  if (els.btnMuteCurrent) {
+    const canMute = Boolean(ev.authorName && ev.authorId !== 'local_tester');
+    els.btnMuteCurrent.classList.toggle('hidden', !canMute);
+    if (canMute) {
+      els.btnMuteCurrent.dataset.authorName = ev.authorName;
+      els.btnMuteCurrent.dataset.authorId = ev.authorId || '';
+      setMuteButtonState(els.btnMuteCurrent, isUserBlocked(ev.authorName, ev.authorId));
+    }
   }
 }
 
@@ -298,11 +395,19 @@ function setMuteButtonState(btn, blocked) {
 }
 
 function syncMuteButtons() {
-  if (!els.feedList) return;
-  const buttons = els.feedList.querySelectorAll('.btn-mute-user');
-  for (const btn of buttons) {
-    const blocked = isUserBlocked(btn.dataset.authorName, btn.dataset.authorId);
-    setMuteButtonState(btn, blocked);
+  if (els.feedList) {
+    const buttons = els.feedList.querySelectorAll('.btn-mute-user');
+    for (const btn of buttons) {
+      const blocked = isUserBlocked(btn.dataset.authorName, btn.dataset.authorId);
+      setMuteButtonState(btn, blocked);
+    }
+  }
+  if (els.btnMuteCurrent && !els.btnMuteCurrent.classList.contains('hidden')) {
+    const blocked = isUserBlocked(
+      els.btnMuteCurrent.dataset.authorName,
+      els.btnMuteCurrent.dataset.authorId,
+    );
+    setMuteButtonState(els.btnMuteCurrent, blocked);
   }
 }
 
@@ -315,6 +420,7 @@ function addOptimisticBlockedUser(authorName, authorId) {
     next.push(authorId);
   }
   currentBlockedUsers = next;
+  setFieldIfClean(els.blockedUsersInput, 'value', currentBlockedUsers.join(', '));
   syncMuteButtons();
 }
 
@@ -336,14 +442,18 @@ async function muteUser(authorName, authorId, btn) {
     if (!res.ok) {
       const err = await res.json().catch(() => ({ error: 'Error al silenciar usuario' }));
       showToast('error', err.error ?? 'Error al silenciar usuario');
-      setMuteButtonState(btn, false);
+      if (btn.dataset.authorName === authorName && !btn.classList.contains('hidden')) {
+        setMuteButtonState(btn, false);
+      }
       return;
     }
     addOptimisticBlockedUser(authorName, authorId);
     showToast('info', `Usuario "${authorName}" silenciado`);
   } catch {
     showToast('error', 'No se pudo conectar para silenciar usuario');
-    setMuteButtonState(btn, false);
+    if (btn.dataset.authorName === authorName && !btn.classList.contains('hidden')) {
+      setMuteButtonState(btn, false);
+    }
   }
 }
 
@@ -396,8 +506,14 @@ function createMessageNode(event, bodyText, tagText, options = {}) {
 }
 
 function createFeedNode(entry) {
-  const statusLabel = entry.reason ? `${entry.status} (${entry.reason})` : entry.status;
-  return createMessageNode(entry.event, entry.event.text, statusLabel, { showMuteButton: true });
+  const node = createMessageNode(entry.event, entry.event.text, formatFeedStatus(entry), {
+    showMuteButton: true,
+  });
+  node.dataset.status = entry.status;
+  if (entry.reason) {
+    node.dataset.reason = entry.reason;
+  }
+  return node;
 }
 
 function renderFeed(items) {
@@ -423,11 +539,17 @@ function renderFeed(items) {
 
 function prependFeed(entry) {
   if (!els.feedList) return;
-  const statusLabel = entry.reason ? `${entry.status} (${entry.reason})` : entry.status;
+  const statusLabel = formatFeedStatus(entry);
   const existing = entry.event?.id
     ? Array.from(els.feedList.children).find((node) => node.dataset.eventId === entry.event.id)
     : null;
   if (existing) {
+    existing.dataset.status = entry.status;
+    if (entry.reason) {
+      existing.dataset.reason = entry.reason;
+    } else {
+      delete existing.dataset.reason;
+    }
     const meta = existing.querySelector('.msg-meta');
     if (meta) {
       meta.textContent = statusLabel;
@@ -461,8 +583,10 @@ function setFieldIfClean(el, prop, value) {
 }
 
 function applyConfigToForm(config, hasObsPassword = false) {
-  setFieldIfClean(els.targetInput, 'value', config.target ?? '');
-  setFieldIfClean(els.sourceModeSelect, 'value', config.sourceMode ?? 'auto');
+  currentServerTarget = config.target ?? '';
+  currentServerSourceMode = config.sourceMode ?? 'auto';
+  setFieldIfClean(els.targetInput, 'value', currentServerTarget);
+  setFieldIfClean(els.sourceModeSelect, 'value', currentServerSourceMode);
 
   currentVoice = config.tts.voice;
   if (els.voiceSelect && !dirtyFields.has('voice-select')) {
@@ -514,6 +638,11 @@ function applyConfigToForm(config, hasObsPassword = false) {
     }
   }
   setFieldIfClean(els.obsPlayerNameInput, 'value', config.obs.playerInputName);
+  setFieldIfClean(
+    els.obsSignalNameInput,
+    'value',
+    config.obs.signalInputName ?? 'YT Chat TTS Signal',
+  );
 
   currentTtsEnabled = Boolean(config.tts.enabled);
   setFieldIfClean(els.chkTtsEnabled, 'checked', currentTtsEnabled);
@@ -534,6 +663,7 @@ function handleSnapshot(snap) {
   renderPlayerBanner(snap.playerCount ?? 0);
   renderSourceStatus(snap.sourceStatus);
   renderObsStatus(snap.obsConnected, snap.obsStreamAudio);
+  renderDockNowPlaying(snap.currentSpeech ?? null);
   renderQueue(snap.queue, snap.isPaused);
   renderFeed(snap.recentMessages);
   renderStats(snap.stats);
@@ -616,10 +746,26 @@ els.testTextInput?.addEventListener('keydown', (event) => {
 
 els.sourceForm?.addEventListener('submit', async (event) => {
   event.preventDefault();
-  const updated = await patchConfig({
-    target: els.targetInput?.value.trim() ?? '',
-    sourceMode: els.sourceModeSelect?.value ?? 'auto',
-  });
+  const target = els.targetInput?.value.trim() ?? '';
+  const sourceMode = els.sourceModeSelect?.value ?? 'auto';
+
+  if (!target && sourceMode !== 'mock' && !currentServerTarget) {
+    showToast('warn', 'Ingresa una URL, Video ID o @canal de YouTube para conectar');
+    return;
+  }
+
+  if (target === currentServerTarget && sourceMode === currentServerSourceMode) {
+    const ok = await sendControl('reconnect_source');
+    if (ok) {
+      for (const id of SOURCE_FORM_FIELD_IDS) {
+        dirtyFields.delete(id);
+      }
+      showToast('info', 'Reconectando al chat en vivo...');
+    }
+    return;
+  }
+
+  const updated = await patchConfig({ target, sourceMode });
   if (updated) {
     for (const id of SOURCE_FORM_FIELD_IDS) {
       dirtyFields.delete(id);
@@ -640,6 +786,17 @@ els.testSpeechForm?.addEventListener('submit', async (event) => {
     if (!res.ok) {
       const err = await res.json().catch(() => ({ error: 'Error al probar voz' }));
       showToast('error', err.error ?? 'Error al probar voz');
+      return;
+    }
+    if (!currentTtsEnabled) {
+      showToast(
+        'warn',
+        'TTS está desactivado: activa "Lectura TTS habilitada" para reproducir la prueba',
+      );
+    } else if (currentIsPaused) {
+      showToast('info', 'TTS está pausado: la prueba quedó en cola');
+    } else if (currentPlayerCount === 0) {
+      showToast('warn', 'Prueba enviada: abre /player para escuchar el audio');
     }
   } catch {
     showToast('error', 'Error de red al enviar prueba de voz');
@@ -661,6 +818,7 @@ els.settingsForm?.addEventListener('submit', async (event) => {
     enabled: Boolean(els.chkObsEnabled?.checked),
     url: els.obsUrlInput?.value.trim() || 'ws://127.0.0.1:4455',
     playerInputName: els.obsPlayerNameInput?.value.trim() || 'YT Chat TTS Player',
+    signalInputName: els.obsSignalNameInput?.value.trim() || 'YT Chat TTS Signal',
   };
 
   const typedPassword = els.obsPasswordInput?.value ?? '';
@@ -723,10 +881,24 @@ els.btnPause?.addEventListener('click', () => void sendControl('toggle_pause'));
 els.btnSkip?.addEventListener('click', () => void sendControl('skip'));
 els.btnClear?.addEventListener('click', () => void sendControl('clear_queue'));
 els.btnStreamAudio?.addEventListener('click', () => void sendControl('toggle_stream_audio'));
+els.btnMuteCurrent?.addEventListener('click', () => {
+  const authorName = els.btnMuteCurrent?.dataset.authorName || '';
+  const authorId = els.btnMuteCurrent?.dataset.authorId || '';
+  if (authorName) {
+    void muteUser(authorName, authorId, els.btnMuteCurrent);
+  }
+});
 
 function connectWs() {
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   ws = new WebSocket(`${proto}//${location.host}/ws?role=dock`);
+
+  ws.addEventListener('open', () => {
+    if (hasConnectedWsOnce) {
+      void loadVoices();
+    }
+    hasConnectedWsOnce = true;
+  });
 
   ws.addEventListener('message', (ev) => {
     let msg;
@@ -749,11 +921,29 @@ function connectWs() {
       case 'obs_status':
         renderObsStatus(msg.payload.connected, msg.payload.streamAudio);
         break;
+      case 'play_audio':
+        renderDockNowPlaying(msg.payload);
+        break;
+      case 'stop_audio':
+        if (
+          !msg.payload?.itemId ||
+          (currentSpeech && currentSpeech.item?.id === msg.payload.itemId)
+        ) {
+          renderDockNowPlaying(null);
+        }
+        break;
       case 'queue_update':
         renderQueue(msg.payload.queue, msg.payload.isPaused);
         break;
       case 'chat_message':
         prependFeed(msg.payload);
+        if (
+          currentSpeech &&
+          msg.payload?.event?.id === currentSpeech.item?.event?.id &&
+          msg.payload.status !== 'queued'
+        ) {
+          renderDockNowPlaying(null);
+        }
         break;
       case 'stats_update':
         renderStats(msg.payload);

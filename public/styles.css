@@ -187,7 +187,8 @@ body {
   text-decoration: underline;
 }
 
-.hidden {
+.hidden,
+[hidden] {
   display: none !important;
 }
 
@@ -470,7 +471,12 @@ details summary {
   transition-behavior: allow-discrete;
 }
 
-.toast:popover-open,
+.toast:popover-open {
+  display: flex;
+  opacity: 1;
+  transform: translateY(0);
+}
+
 .toast.toast-open {
   display: flex;
   opacity: 1;
@@ -599,4 +605,35 @@ body.player-page {
 .btn-mute-user:disabled {
   opacity: 0.65;
   cursor: not-allowed;
+}
+
+.dock-now-playing {
+  border: 1px solid var(--border-subtle);
+  border-left: 4px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.dock-now-playing[data-active='true'] {
+  border-left-color: var(--accent-primary);
+}
+
+.dock-now-playing[data-priority='superchat'] {
+  border-left-color: var(--superchat-border);
+  background: var(--superchat-bg);
+}
+
+.dock-now-playing[data-priority='member'] {
+  border-left-color: var(--member-border);
+  background: var(--member-bg);
+}
+
+body.player-overlay .top-bar,
+body.player-overlay #sink-panel,
+body.player-overlay .now-playing-card[data-active='false'] {
+  display: none;
 }

@@ -28,6 +28,13 @@
         <a href="/player" target="_blank" rel="noopener">Abrir /player</a>
       </div>
 
+      <div id="player-duplicate-banner" class="banner-warn hidden" role="alert">
+        <span id="player-duplicate-text"
+          >Hay varios reproductores <code>/player</code> conectados simultáneamente (puede producir
+          eco). Cierra las pestañas duplicadas y deja solo uno activo.</span
+        >
+      </div>
+
       <main class="main-stack">
         <section class="card" aria-labelledby="heading-stream">
           <h2 id="heading-stream">Conexión al directo (Solo Lectura)</h2>
@@ -37,7 +44,7 @@
               <input
                 id="target-input"
                 type="text"
-                placeholder="https://youtube.com/watch?v=... o @TuCanal"
+                placeholder="https://youtube.com/watch?v=..., Studio o @TuCanal"
                 autocomplete="off"
               />
             </div>
@@ -68,6 +75,29 @@
             <button id="btn-stream-audio" type="button" class="btn" aria-pressed="false">
               Enviar al directo: NO
             </button>
+          </div>
+          <div
+            id="dock-now-playing"
+            class="dock-now-playing"
+            data-active="false"
+            data-priority="normal"
+            aria-live="polite"
+          >
+            <div class="msg-head">
+              <span id="dock-now-author" class="msg-author">Leyendo ahora: En espera</span>
+              <div class="msg-head-actions">
+                <span id="dock-now-meta" class="msg-meta">Sin reproducción activa</span>
+                <button
+                  id="btn-mute-current"
+                  type="button"
+                  class="btn-mute-user hidden"
+                  aria-label="Silenciar autor en reproducción"
+                >
+                  Silenciar
+                </button>
+              </div>
+            </div>
+            <p id="dock-now-text" class="msg-body">Esperando mensajes del chat...</p>
           </div>
           <form id="test-speech-form" class="field-row">
             <div class="field">
@@ -199,6 +229,10 @@
                 <div class="field">
                   <label for="obs-player-name-input">Nombre Fuente Player en OBS</label>
                   <input id="obs-player-name-input" type="text" />
+                </div>
+                <div class="field">
+                  <label for="obs-signal-name-input">Nombre Fuente Signal en OBS (Hotkeys)</label>
+                  <input id="obs-signal-name-input" type="text" />
                 </div>
               </div>
 
