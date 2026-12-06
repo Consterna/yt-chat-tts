@@ -531,6 +531,47 @@ function defaultWebSocketFactory(url: string, headers: Record<string, string>): 
   return socket;
 }
 
+function raceWithAbortSignal<T>(
+  promise: Promise<T>,
+  signal: AbortSignal,
+  createAbortError: () => Error,
+): Promise<T> {
+  promise.catch(() => undefined);
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      reject(createAbortError());
+    };
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (err) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
 export async function listEdgeVoices(options?: {
   timeoutMs?: number;
   fetchFn?: typeof fetch;
@@ -544,15 +585,25 @@ export async function listEdgeVoices(options?: {
       ? setTimeout(() => controller.abort(), timeoutMs)
       : undefined;
 
+  const createTimeoutError = (): Error => {
+    const err = new Error(`Edge voices list timeout tras ${timeoutMs}ms`);
+    err.name = 'TimeoutError';
+    return err;
+  };
+
   const requestOnce = async (): Promise<Response> => {
     const url = `${VOICE_LIST_URL}&Sec-MS-GEC=${generateSecMsGecV2()}&Sec-MS-GEC-Version=${SEC_MS_GEC_VERSION}`;
-    return fetchFn(url, {
-      headers: {
-        ...VOICE_HEADERS,
-        Cookie: `muid=${generateMuid()};`,
-      },
-      signal: controller.signal,
-    });
+    return raceWithAbortSignal(
+      fetchFn(url, {
+        headers: {
+          ...VOICE_HEADERS,
+          Cookie: `muid=${generateMuid()};`,
+        },
+        signal: controller.signal,
+      }),
+      controller.signal,
+      createTimeoutError,
+    );
   };
 
   try {
@@ -563,7 +614,11 @@ export async function listEdgeVoices(options?: {
     if (!res.ok) {
       throw new Error(`Edge voices list HTTP ${res.status}`);
     }
-    const data = (await res.json()) as unknown;
+    const data = (await raceWithAbortSignal(
+      res.json(),
+      controller.signal,
+      createTimeoutError,
+    )) as unknown;
     if (!Array.isArray(data)) {
       return [];
     }
@@ -666,6 +721,11 @@ export class EdgeTtsProvider implements TtsProvider {
       ) {
         return this.synthesizeViaWebSocket(request, options, deadlineMs);
       }
+      if (options?.signal?.aborted) {
+        const abortErr = new Error('Operación de síntesis TTS abortada');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
       throw err;
     }
   }
@@ -682,22 +742,31 @@ export class EdgeTtsProvider implements TtsProvider {
       return false;
     }
     const remainingMs = Number.isFinite(deadlineMs) ? deadlineMs - now : this.timeoutMs;
-    if (remainingMs <= 100) {
+    if (Number.isFinite(deadlineMs) && remainingMs <= 100) {
       return false;
     }
     lastClockSkewCheckMs = now;
-    const probeTimeoutMs = Math.min(1_500, remainingMs);
+    const probeTimeoutMs =
+      remainingMs > 0 && Number.isFinite(remainingMs) ? Math.min(1_500, remainingMs) : 1_500;
     const probeAbort = new AbortController();
     const onExternalAbort = () => probeAbort.abort();
     externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
     const timer = setTimeout(() => probeAbort.abort(), probeTimeoutMs);
 
     try {
-      const res = await this.fetchFn(VOICE_LIST_URL, {
-        method: 'HEAD',
-        headers: VOICE_HEADERS,
-        signal: probeAbort.signal,
-      });
+      const res = await raceWithAbortSignal(
+        this.fetchFn(VOICE_LIST_URL, {
+          method: 'HEAD',
+          headers: VOICE_HEADERS,
+          signal: probeAbort.signal,
+        }),
+        probeAbort.signal,
+        () => {
+          const err = new Error(`Edge clock-skew probe timeout tras ${probeTimeoutMs}ms`);
+          err.name = 'TimeoutError';
+          return err;
+        },
+      );
       return applyServerDateClockSkew(res.headers.get('date'));
     } catch {
       return false;

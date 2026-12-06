@@ -503,6 +503,80 @@ describe('EdgeTtsProvider', () => {
     expect(voices).toEqual([{ ShortName: 'es-CO-GonzaloNeural', Gender: 'Male', Locale: 'es-CO' }]);
     resetEdgeDrmStateForTesting();
   });
+
+  it('rejects listEdgeVoices() on timeout even if fetchFn or res.json() ignores AbortSignal, and aborts clock-skew probe cleanly', async () => {
+    resetEdgeDrmStateForTesting();
+
+    await expect(
+      listEdgeVoices({
+        timeoutMs: 40,
+        fetchFn: () => new Promise(() => {}),
+      }),
+    ).rejects.toMatchObject({
+      name: 'TimeoutError',
+      message: 'Edge voices list timeout tras 40ms',
+    });
+
+    await expect(
+      listEdgeVoices({
+        timeoutMs: 40,
+        fetchFn: async () =>
+          ({
+            ok: true,
+            status: 200,
+            headers: new Headers(),
+            json: () => new Promise(() => {}),
+          }) as unknown as Response,
+      }),
+    ).rejects.toMatchObject({
+      name: 'TimeoutError',
+      message: 'Edge voices list timeout tras 40ms',
+    });
+
+    const controller = new AbortController();
+    let probeStarted!: () => void;
+    const probeStartedPromise = new Promise<void>((resolve) => {
+      probeStarted = resolve;
+    });
+    const abortingProvider = new EdgeTtsProvider({
+      timeoutMs: 0,
+      webSocketFactory: () => {
+        const listeners = new Map<string, (...args: any[]) => void>();
+        const ws: EdgeWebSocketLike = {
+          readyState: 0,
+          send() {},
+          close() {},
+          addEventListener(type, fn) {
+            listeners.set(type, fn);
+          },
+          removeEventListener(type) {
+            listeners.delete(type);
+          },
+        };
+        queueMicrotask(() => listeners.get('error')?.({ message: '403' }));
+        return ws;
+      },
+      fetchFn: () => {
+        probeStarted();
+        return new Promise(() => {});
+      },
+    });
+
+    const synthPromise = abortingProvider.synthesize(
+      {
+        text: 'Abortar durante probe',
+        voice: 'es-CO-GonzaloNeural',
+        rate: '+0%',
+        pitch: '+0Hz',
+      },
+      { signal: controller.signal },
+    );
+
+    await probeStartedPromise;
+    controller.abort();
+    await expect(synthPromise).rejects.toMatchObject({ name: 'AbortError' });
+    resetEdgeDrmStateForTesting();
+  });
 });
 
 describe('TtsManager', () => {

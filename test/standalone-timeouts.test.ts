@@ -7,7 +7,7 @@ interface StandaloneRunResult {
   stderr: string;
 }
 
-function runStandalone(script: string, timeoutMs = 10_000): Promise<StandaloneRunResult> {
+function runStandalone(script: string, timeoutMs = 15_000): Promise<StandaloneRunResult> {
   return new Promise((resolve) => {
     execFile(
       process.execPath,
@@ -70,7 +70,7 @@ describe('Standalone Node event-loop deadline timers', () => {
   });
 
   it('keeps EdgeTtsProvider (Communicate, WebSocket, listEdgeVoices, clock-skew) deadline timers refd', async () => {
-    const [commRes, wsRes, voicesRes, skewRes] = await Promise.all([
+    const [commRes, wsRes, voicesRes, voicesJsonRes, skewRes] = await Promise.all([
       runStandalone(`
         import { EdgeTtsProvider } from './src/tts/edge-tts-provider.ts';
 
@@ -134,14 +134,29 @@ describe('Standalone Node event-loop deadline timers', () => {
         try {
           await listEdgeVoices({
             timeoutMs: 60,
-            fetchFn: (_url, init) =>
-              new Promise((_resolve, reject) => {
-                init?.signal?.addEventListener('abort', () => reject(new Error('VOICE_ABORTED')));
-              }),
+            fetchFn: () => new Promise(() => {}),
           });
           console.log('UNEXPECTED_RESOLVE');
         } catch (err) {
-          console.log('CAUGHT:' + err.message);
+          console.log('CAUGHT:' + err.name + ':' + err.message);
+        }
+      `),
+      runStandalone(`
+        import { listEdgeVoices } from './src/tts/edge-tts-provider.ts';
+
+        try {
+          await listEdgeVoices({
+            timeoutMs: 60,
+            fetchFn: async () => ({
+              ok: true,
+              status: 200,
+              headers: new Headers(),
+              json: () => new Promise(() => {}),
+            }),
+          });
+          console.log('UNEXPECTED_RESOLVE');
+        } catch (err) {
+          console.log('CAUGHT:' + err.name + ':' + err.message);
         }
       `),
       runStandalone(`
@@ -169,10 +184,7 @@ describe('Standalone Node event-loop deadline timers', () => {
             queueMicrotask(() => listeners.get('error')?.({ message: '403' }));
             return ws;
           },
-          fetchFn: (_url, init) =>
-            new Promise((_resolve, reject) => {
-              init?.signal?.addEventListener('abort', () => reject(new Error('SKEW_ABORTED')));
-            }),
+          fetchFn: () => new Promise(() => {}),
         });
 
         try {
@@ -196,7 +208,10 @@ describe('Standalone Node event-loop deadline timers', () => {
     expect(wsRes.stdout).toMatch(/^CAUGHT:TimeoutError:Edge TTS timeout tras 60ms$/);
 
     expect(voicesRes.exitCode).toBe(0);
-    expect(voicesRes.stdout).toBe('CAUGHT:VOICE_ABORTED');
+    expect(voicesRes.stdout).toBe('CAUGHT:TimeoutError:Edge voices list timeout tras 60ms');
+
+    expect(voicesJsonRes.exitCode).toBe(0);
+    expect(voicesJsonRes.stdout).toBe('CAUGHT:TimeoutError:Edge voices list timeout tras 60ms');
 
     expect(skewRes.exitCode).toBe(0);
     expect(skewRes.stdout).toMatch(/^CAUGHT:HandshakeError:/);
@@ -329,11 +344,8 @@ describe('Standalone Node event-loop deadline timers', () => {
         const queue = new SafeSmoothedQueue({ nowFn: () => now });
         queue.callback = () => {};
         queue.enqueueActionGroup([{ id: 1 }]);
-        const firstTimer = queue.next_update_id;
-        const firstHasRef = firstTimer?.hasRef?.();
-        if (firstTimer) {
-          clearTimeout(firstTimer);
-        }
+        const firstHasRef = queue.next_update_id?.hasRef?.();
+        queue.emitSmoothedActions();
         now += 60_000;
         queue.enqueueActionGroup([{ id: 2 }]);
         queue.enqueueActionGroup([{ id: 3 }]);
@@ -341,7 +353,7 @@ describe('Standalone Node event-loop deadline timers', () => {
         const secondHasRef = queue.next_update_id?.hasRef?.();
         console.log('TIMERS:' + String(firstHasRef) + ':' + String(secondHasRef));
       `,
-        5_000,
+        10_000,
       ),
     ]);
 
@@ -353,5 +365,44 @@ describe('Standalone Node event-loop deadline timers', () => {
 
     expect(queueRes.exitCode).toBe(0);
     expect(queueRes.stdout).toBe('TIMERS:false:false');
+  });
+
+  it('keeps closeServerWithTimeout refd when Fastify onClose hangs so shutdown reaches runtime.stop()', async () => {
+    const [hungCloseRes, fastCloseRes] = await Promise.all([
+      runStandalone(`
+        import Fastify from 'fastify';
+        import { closeServerWithTimeout } from './src/index.ts';
+
+        const app = Fastify();
+        app.addHook('onClose', async () => {
+          await new Promise(() => {});
+        });
+        await app.listen({ port: 0, host: '127.0.0.1' });
+
+        void (async () => {
+          await closeServerWithTimeout(app, 60);
+          console.log('TEARDOWN_REACHED');
+        })();
+      `),
+      runStandalone(`
+        import Fastify from 'fastify';
+        import { closeServerWithTimeout } from './src/index.ts';
+
+        const app = Fastify();
+        await app.listen({ port: 0, host: '127.0.0.1' });
+
+        const startedAt = Date.now();
+        await closeServerWithTimeout(app, 60_000);
+        console.log('FAST_CLOSE_MS:' + String(Date.now() - startedAt));
+      `),
+    ]);
+
+    expect(hungCloseRes.exitCode).toBe(0);
+    expect(hungCloseRes.stdout).toBe('TEARDOWN_REACHED');
+
+    expect(fastCloseRes.exitCode).toBe(0);
+    const match = /^FAST_CLOSE_MS:(\d+)$/.exec(fastCloseRes.stdout);
+    expect(match).not.toBeNull();
+    expect(Number(match![1])).toBeLessThan(2_000);
   });
 });

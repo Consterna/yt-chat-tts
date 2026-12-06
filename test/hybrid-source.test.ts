@@ -1449,6 +1449,27 @@ describe('InnerTubeSource', () => {
       process.off('warning', onWarning);
     }
   });
+
+  it('cancels an armed SafeSmoothedQueue timer when emitSmoothedActions() is invoked directly', async () => {
+    let now = 1_000;
+    const emitted: unknown[][] = [];
+    const queue = new SafeSmoothedQueue({ nowFn: () => now });
+    queue.callback = (actions) => {
+      emitted.push(actions);
+    };
+
+    queue.enqueueActionGroup(['g1']);
+    now += 60_000;
+    queue.enqueueActionGroup(['g2']);
+    queue.enqueueActionGroup(['g3']);
+    // Direct call while the 0ms initial timer is still armed must cancel it so g2 is not drained prematurely
+    queue.emitSmoothedActions();
+
+    await new Promise((r) => setTimeout(r, 30));
+    expect(emitted).toEqual([['g1']]);
+    expect(queue.next_update_id).not.toBeNull();
+    queue.clear();
+  });
 });
 
 describe('HybridChatSource', () => {

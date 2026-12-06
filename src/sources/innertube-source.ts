@@ -222,6 +222,7 @@ export class SafeSmoothedQueue {
 
     if (this.nextUpdateTimer === null) {
       const timer = setTimeout(() => {
+        this.nextUpdateTimer = null;
         this.emitSmoothedActions();
       }, 0);
       timer.unref?.();
@@ -230,7 +231,10 @@ export class SafeSmoothedQueue {
   }
 
   emitSmoothedActions(): void {
-    this.nextUpdateTimer = null;
+    if (this.nextUpdateTimer !== null) {
+      clearTimeout(this.nextUpdateTimer);
+      this.nextUpdateTimer = null;
+    }
     if ((this.isRunning && !this.isRunning()) || this.actionQueue.length === 0) {
       return;
     }
@@ -266,6 +270,7 @@ export class SafeSmoothedQueue {
         nextDelay = Number.isFinite(raw) ? Math.min(1_000, Math.max(80, Math.round(raw))) : 80;
       }
       const timer = setTimeout(() => {
+        this.nextUpdateTimer = null;
         this.emitSmoothedActions();
       }, nextDelay);
       timer.unref?.();

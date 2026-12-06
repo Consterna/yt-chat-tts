@@ -37,6 +37,34 @@ export function isMainModule(): boolean {
   }
 }
 
+export async function closeServerWithTimeout(
+  server: { close(): Promise<unknown> },
+  timeoutMs = 3_000,
+): Promise<void> {
+  const closePromise = Promise.resolve()
+    .then(() => server.close())
+    .catch(() => undefined);
+
+  if (!(timeoutMs > 0 && Number.isFinite(timeoutMs))) {
+    await closePromise;
+    return;
+  }
+
+  let closeTimeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      closePromise,
+      new Promise<void>((resolve) => {
+        closeTimeout = setTimeout(resolve, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (closeTimeout !== undefined) {
+      clearTimeout(closeTimeout);
+    }
+  }
+}
+
 export async function main(): Promise<void> {
   loadDotEnvIfPresent();
   const rawArgs = process.argv.slice(2);
@@ -102,17 +130,7 @@ export async function main(): Promise<void> {
       return;
     }
     shuttingDown = true;
-    let closeTimeout: ReturnType<typeof setTimeout> | undefined;
-    await Promise.race([
-      server.close().catch(() => undefined),
-      new Promise<void>((resolve) => {
-        closeTimeout = setTimeout(resolve, 3_000);
-        closeTimeout.unref?.();
-      }),
-    ]);
-    if (closeTimeout !== undefined) {
-      clearTimeout(closeTimeout);
-    }
+    await closeServerWithTimeout(server, 3_000);
     await runtime.stop().catch(() => undefined);
     await runtimeStartPromise;
     process.exit(0);
