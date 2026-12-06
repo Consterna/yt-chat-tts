@@ -988,4 +988,87 @@ describe('ObsBridge epoch/seq, monitor sync, and exponential backoff', () => {
 
     await runtime.stop();
   });
+
+  it('suppresses late out-of-order messages from a moderator-banned author during the grace window without permanently persisting blockedUsers', async () => {
+    let sourceCb: SourceCallbacks | null = null;
+    const fakeSource: ChatSource = {
+      name: 'mock',
+      async start(_t, cb) {
+        sourceCb = cb;
+      },
+      async stop() {},
+    };
+
+    const actionEvents: string[] = [];
+    const actionBus = new ActionBus();
+    actionBus.register({
+      name: 'mod-spy',
+      handle(ev) {
+        actionEvents.push(ev.id);
+      },
+    });
+
+    const configStore = new ConfigStore({
+      dbPath: ':memory:',
+      envDefaults: {
+        target: 'mock',
+        sourceMode: 'mock',
+        filters: { cooldownMs: 0 },
+        obs: { enabled: false },
+      },
+    });
+    const runtime = new RuntimeController({
+      configStore,
+      chatSource: new HybridChatSource({ mockFactory: () => fakeSource }),
+      ttsManager: new TtsManager({
+        edgeProvider: {
+          name: 'edge',
+          synthesize: async (req) => ({
+            buffer: Buffer.from(req.text),
+            mimeType: 'audio/mpeg',
+            provider: 'edge',
+          }),
+        },
+      }),
+      obsBridge: new ObsBridge({ clientFactory: () => new MockObsClient() }),
+      actionBus,
+      moderationSuppressMs: 60,
+    });
+    await runtime.start();
+
+    // Moderator timeout/ban arrives BEFORE an already-buffered message from UC_late_troll
+    sourceCb!.onModeration?.({
+      kind: 'delete_author',
+      authorId: 'UC_late_troll',
+      authorName: '@LateTroll',
+    });
+
+    sourceCb!.onEvent(
+      makeChatEvent('late-1', 'mensaje retrasado toxico', '@LateTroll', 'UC_late_troll'),
+    );
+    await new Promise((r) => setTimeout(r, 15));
+
+    const snapDuringGrace = runtime.getSnapshot();
+    expect(snapDuringGrace.currentSpeech).toBeNull();
+    expect(snapDuringGrace.queue).toHaveLength(0);
+    expect(actionEvents).toEqual([]);
+    expect(snapDuringGrace.recentMessages.find((r) => r.event.id === 'late-1')).toMatchObject({
+      status: 'filtered',
+      reason: 'moderator_deleted',
+    });
+    // Temporary YouTube timeout must NOT permanently add the user to persisted blockedUsers
+    expect(snapDuringGrace.config.filters.blockedUsers).not.toContain('UC_late_troll');
+    expect(snapDuringGrace.config.filters.blockedUsers).not.toContain('@LateTroll');
+
+    // After moderationSuppressMs expires, a fresh message from the unbanned/un-timed-out user is allowed again
+    await new Promise((r) => setTimeout(r, 70));
+    sourceCb!.onEvent(
+      makeChatEvent('after-timeout', 'ya cumpli el timeout', '@LateTroll', 'UC_late_troll'),
+    );
+    await expect
+      .poll(() => runtime.getSnapshot().currentSpeech?.item.event.id)
+      .toBe('after-timeout');
+
+    await runtime.stop();
+  });
 });

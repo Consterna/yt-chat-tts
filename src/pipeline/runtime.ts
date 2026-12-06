@@ -36,7 +36,10 @@ export interface RuntimeControllerDeps {
   obsBridge: ObsBridge;
   actionBus?: ActionBus;
   playbackWatchdogMs?: number;
+  moderationSuppressMs?: number;
 }
+
+const MAX_MODERATED_AUTHORS = 500;
 
 export class RuntimeController {
   private readonly configStore: ConfigStore;
@@ -49,7 +52,9 @@ export class RuntimeController {
   private readonly queue: TtsPriorityQueue;
   private readonly recentMessages = new RingBuffer<RuntimeSnapshot['recentMessages'][number]>(200);
   private readonly listeners = new Set<RuntimeBroadcastListener>();
+  private readonly moderatedAuthors = new Map<string, number>();
   private readonly playbackWatchdogMs: number;
+  private readonly moderationSuppressMs: number;
 
   private config: AppConfig;
   private sourceStatus: SourceStatus;
@@ -86,6 +91,7 @@ export class RuntimeController {
     this.obsBridge = deps.obsBridge;
     this.actionBus = deps.actionBus ?? new ActionBus();
     this.playbackWatchdogMs = deps.playbackWatchdogMs ?? 45_000;
+    this.moderationSuppressMs = deps.moderationSuppressMs ?? 30_000;
 
     this.config = this.configStore.getConfig();
     this.queue = new TtsPriorityQueue(this.config.tts.maxQueueSize);
@@ -188,6 +194,7 @@ export class RuntimeController {
       this.synthesizingItem = null;
     }
     this.clearWatchdog();
+    this.moderatedAuthors.clear();
     this.currentSpeech = null;
     this.ttsManager.setPinnedAudio(null);
 
@@ -532,7 +539,76 @@ export class RuntimeController {
           payload: { queue: this.queue.toArray(), isPaused: this.isPaused },
         });
       }
+      if (this.currentSpeech && matchesUser(this.currentSpeech.item.event)) {
+        this.skipCurrent(this.currentSpeech.item.id, {
+          status: 'filtered',
+          reason: 'blocked_user',
+        });
+      } else if (this.synthesizingItem && matchesUser(this.synthesizingItem.event)) {
+        this.skipCurrent(this.synthesizingItem.id, {
+          status: 'filtered',
+          reason: 'blocked_user',
+        });
+      }
     });
+  }
+
+  private recordModeratedAuthor(authorId: string, authorName: string, nowMs = Date.now()): void {
+    if (this.moderationSuppressMs <= 0) {
+      return;
+    }
+    const expiresAt = nowMs + this.moderationSuppressMs;
+    const keys: string[] = [];
+    if (authorId) {
+      keys.push(`id:${authorId.toLowerCase()}`);
+    }
+    const normName = normalizeUserHandle(authorName);
+    if (normName) {
+      keys.push(`name:${normName}`);
+    }
+    for (const key of keys) {
+      this.moderatedAuthors.delete(key);
+      if (this.moderatedAuthors.size >= MAX_MODERATED_AUTHORS) {
+        for (const [existingKey, exp] of this.moderatedAuthors.entries()) {
+          if (exp <= nowMs) {
+            this.moderatedAuthors.delete(existingKey);
+          }
+        }
+        if (this.moderatedAuthors.size >= MAX_MODERATED_AUTHORS) {
+          const oldest = this.moderatedAuthors.keys().next();
+          if (!oldest.done) {
+            this.moderatedAuthors.delete(oldest.value);
+          }
+        }
+      }
+      this.moderatedAuthors.set(key, expiresAt);
+    }
+  }
+
+  private isRecentlyModeratedAuthor(event: ChatEvent, nowMs = Date.now()): boolean {
+    if (this.moderatedAuthors.size === 0) {
+      return false;
+    }
+    const checkKey = (key: string): boolean => {
+      const exp = this.moderatedAuthors.get(key);
+      if (exp === undefined) {
+        return false;
+      }
+      if (exp > nowMs) {
+        return true;
+      }
+      this.moderatedAuthors.delete(key);
+      return false;
+    };
+    const normId = event.authorId ? event.authorId.trim().toLowerCase() : '';
+    if (normId && checkKey(`id:${normId}`)) {
+      return true;
+    }
+    const normName = normalizeUserHandle(event.authorName);
+    if (normName && checkKey(`name:${normName}`)) {
+      return true;
+    }
+    return false;
   }
 
   private handleModeration(moderation: ChatModerationEvent): void {
@@ -579,6 +655,8 @@ export class RuntimeController {
     if (!authorId && !authorName) {
       return;
     }
+
+    this.recordModeratedAuthor(authorId, authorName);
 
     const normId = authorId.toLowerCase();
     const normName = normalizeUserHandle(authorName);
@@ -733,6 +811,17 @@ export class RuntimeController {
 
   private async onIncomingEvent(event: ChatEvent): Promise<void> {
     this.stats.received += 1;
+
+    if (this.isRecentlyModeratedAuthor(event)) {
+      this.stats.filtered += 1;
+      this.recordAndBroadcastMessage({
+        event,
+        status: 'filtered',
+        reason: 'moderator_deleted',
+      });
+      return;
+    }
+
     const decision = this.filterPipeline.evaluate(event, this.config.filters);
 
     if (decision.allowed || decision.reason === 'bot_command') {

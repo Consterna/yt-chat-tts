@@ -57,6 +57,7 @@ export interface ServerOptions {
   runtime: RuntimeController;
   publicDir?: string;
   heartbeatIntervalMs?: number;
+  listVoicesFn?: typeof listEdgeVoices;
 }
 
 interface WsSocketLike {
@@ -104,14 +105,17 @@ function isLoopbackHostname(hostname: string): boolean {
   );
 }
 
-function validateOriginAndFetchSite(
+function validateHostHeader(
   req: FastifyRequest,
-): { ok: true } | { ok: false; reason: string } {
+): { ok: true; hostHeader: string } | { ok: false; reason: string } {
   const rawHost = req.headers.host;
   if (typeof rawHost !== 'string' || !rawHost.trim()) {
     return { ok: false, reason: 'Encabezado Host requerido' };
   }
   const hostHeader = rawHost.trim();
+  if (hostHeader.includes('/') || hostHeader.includes('\\') || /\s/.test(hostHeader)) {
+    return { ok: false, reason: 'Encabezado Host inválido' };
+  }
   let hostUrl: URL;
   try {
     hostUrl = new URL(`http://${hostHeader}`);
@@ -123,14 +127,24 @@ function validateOriginAndFetchSite(
     hostUrl.search !== '' ||
     hostUrl.hash !== '' ||
     hostUrl.username !== '' ||
-    hostUrl.password !== '' ||
-    hostHeader.includes('/')
+    hostUrl.password !== ''
   ) {
     return { ok: false, reason: 'Encabezado Host inválido' };
   }
   if (isLoopbackAddress(req.socket?.localAddress) && !isLoopbackHostname(hostUrl.hostname)) {
     return { ok: false, reason: 'Host no permitido para este servidor local' };
   }
+  return { ok: true, hostHeader };
+}
+
+function validateOriginAndFetchSite(
+  req: FastifyRequest,
+): { ok: true } | { ok: false; reason: string } {
+  const hostCheck = validateHostHeader(req);
+  if (!hostCheck.ok) {
+    return hostCheck;
+  }
+  const { hostHeader } = hostCheck;
 
   const rawFetchSite = req.headers['sec-fetch-site'];
   if (rawFetchSite !== undefined) {
@@ -155,13 +169,17 @@ function validateOriginAndFetchSite(
     if (origin.toLowerCase() === 'null') {
       return { ok: false, reason: 'Origen nulo no permitido' };
     }
+    if (origin.includes('\\') || /\s/.test(origin)) {
+      return { ok: false, reason: 'Formato de encabezado Origin inválido' };
+    }
     let originUrl: URL;
     try {
       originUrl = new URL(origin);
     } catch {
       return { ok: false, reason: 'Encabezado Origin inválido' };
     }
-    if (originUrl.protocol !== 'http:' && originUrl.protocol !== 'https:') {
+    const expectedProtocol = req.protocol === 'https' ? 'https:' : 'http:';
+    if (originUrl.protocol !== expectedProtocol) {
       return { ok: false, reason: 'Esquema de origen no permitido' };
     }
     if (
@@ -174,7 +192,7 @@ function validateOriginAndFetchSite(
     ) {
       return { ok: false, reason: 'Formato de encabezado Origin inválido' };
     }
-    const expectedUrl = new URL(`${originUrl.protocol}//${hostHeader}`);
+    const expectedUrl = new URL(`${expectedProtocol}//${hostHeader}`);
     if (originUrl.origin.toLowerCase() !== expectedUrl.origin.toLowerCase()) {
       return { ok: false, reason: 'Origen no permitido para este host local' };
     }
@@ -226,6 +244,7 @@ function validateJsonContentType(
 export async function buildServer(options: ServerOptions): Promise<FastifyInstance> {
   const { runtime } = options;
   const heartbeatIntervalMs = options.heartbeatIntervalMs ?? 30_000;
+  const listVoicesFn = options.listVoicesFn ?? listEdgeVoices;
   const app = Fastify({ logger: false });
   const startedAt = Date.now();
   const sockets = new Map<WsSocketLike, WsClientMeta>();
@@ -253,6 +272,14 @@ export async function buildServer(options: ServerOptions): Promise<FastifyInstan
       }
       wss.close(done);
     },
+  });
+
+  // Register Host guard AFTER fastifyWebsocket so req.ws is marked first and rejected WS upgrades tear down cleanly.
+  app.addHook('onRequest', async (req, reply) => {
+    const hostCheck = validateHostHeader(req);
+    if (!hostCheck.ok) {
+      return reply.code(403).send({ error: hostCheck.reason });
+    }
   });
   await app.register(fastifyStatic, {
     root: options.publicDir ?? PUBLIC_DIR,
@@ -455,9 +482,9 @@ export async function buildServer(options: ServerOptions): Promise<FastifyInstan
       return { voices: cachedVoices };
     }
     try {
-      const remote = await listEdgeVoices({ timeoutMs: 4_000 });
+      const remote = await listVoicesFn({ timeoutMs: 4_000 });
       if (Array.isArray(remote) && remote.length > 0) {
-        cachedVoices = remote
+        const mapped = remote
           .filter(
             (v) =>
               v &&
@@ -479,7 +506,8 @@ export async function buildServer(options: ServerOptions): Promise<FastifyInstan
             FriendlyName: v.Gender ? `${v.ShortName} (${v.Gender})` : v.ShortName,
             Locale: v.Locale,
           }));
-        if (cachedVoices.length > 0) {
+        if (mapped.length > 0) {
+          cachedVoices = mapped;
           return { voices: cachedVoices };
         }
       }

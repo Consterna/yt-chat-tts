@@ -374,6 +374,25 @@ export function resetEdgeDrmStateForTesting(): void {
   cachedTokenValue = null;
 }
 
+function applyServerDateClockSkew(dateHeader: string | null): boolean {
+  if (!dateHeader) {
+    return false;
+  }
+  const serverMs = Date.parse(dateHeader);
+  if (!Number.isFinite(serverMs)) {
+    return false;
+  }
+  const effectiveLocalSec = Date.now() / 1000 + clockSkewSeconds;
+  const diffSec = serverMs / 1000 - effectiveLocalSec;
+  if (Math.abs(diffSec) > CLOCK_SKEW_THRESHOLD_SECONDS) {
+    clockSkewSeconds += diffSec;
+    cachedTokenWindowKey = null;
+    cachedTokenValue = null;
+    return true;
+  }
+  return false;
+}
+
 export function generateSecMsGecV2(unixSeconds?: number): string {
   const effectiveSec = unixSeconds ?? Date.now() / 1000 + clockSkewSeconds;
   const winSec = BigInt(Math.floor(effectiveSec)) + WIN_EPOCH_SECONDS;
@@ -518,7 +537,6 @@ export async function listEdgeVoices(options?: {
 }): Promise<EdgeVoiceDescriptor[]> {
   const timeoutMs = options?.timeoutMs ?? 4_000;
   const fetchFn = options?.fetchFn ?? fetch;
-  const url = `${VOICE_LIST_URL}&Sec-MS-GEC=${generateSecMsGecV2()}&Sec-MS-GEC-Version=${SEC_MS_GEC_VERSION}`;
 
   const controller = new AbortController();
   const timer =
@@ -527,14 +545,22 @@ export async function listEdgeVoices(options?: {
       : undefined;
   timer?.unref?.();
 
-  try {
-    const res = await fetchFn(url, {
+  const requestOnce = async (): Promise<Response> => {
+    const url = `${VOICE_LIST_URL}&Sec-MS-GEC=${generateSecMsGecV2()}&Sec-MS-GEC-Version=${SEC_MS_GEC_VERSION}`;
+    return fetchFn(url, {
       headers: {
         ...VOICE_HEADERS,
         Cookie: `muid=${generateMuid()};`,
       },
       signal: controller.signal,
     });
+  };
+
+  try {
+    let res = await requestOnce();
+    if (res.status === 403 && applyServerDateClockSkew(res.headers.get('date'))) {
+      res = await requestOnce();
+    }
     if (!res.ok) {
       throw new Error(`Edge voices list HTTP ${res.status}`);
     }
@@ -674,23 +700,7 @@ export class EdgeTtsProvider implements TtsProvider {
         headers: VOICE_HEADERS,
         signal: probeAbort.signal,
       });
-      const dateHeader = res.headers.get('date');
-      if (!dateHeader) {
-        return false;
-      }
-      const serverMs = Date.parse(dateHeader);
-      if (!Number.isFinite(serverMs)) {
-        return false;
-      }
-      const effectiveLocalSec = Date.now() / 1000 + clockSkewSeconds;
-      const diffSec = serverMs / 1000 - effectiveLocalSec;
-      if (Math.abs(diffSec) > CLOCK_SKEW_THRESHOLD_SECONDS) {
-        clockSkewSeconds += diffSec;
-        cachedTokenWindowKey = null;
-        cachedTokenValue = null;
-        return true;
-      }
-      return false;
+      return applyServerDateClockSkew(res.headers.get('date'));
     } catch {
       return false;
     } finally {

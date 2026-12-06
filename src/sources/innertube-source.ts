@@ -278,6 +278,14 @@ export class InnerTubeSource implements ChatSource {
       }
 
       this.ytNodes = ytModule.YTNodes;
+      const ytLog = (
+        ytModule as unknown as {
+          Log?: { setLevel?: (...levels: number[]) => void; Level?: { ERROR?: number } };
+        }
+      ).Log;
+      if (typeof ytLog?.setLevel === 'function' && typeof ytLog.Level?.ERROR === 'number') {
+        ytLog.setLevel(ytLog.Level.ERROR);
+      }
 
       const yt =
         this.injectedClient ??

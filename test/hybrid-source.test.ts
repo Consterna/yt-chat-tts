@@ -1207,9 +1207,16 @@ describe('InnerTubeSource', () => {
       stop() {},
     });
 
+    const appliedLogLevels: number[] = [];
     const liveSource = new InnerTubeSource({
       youtubeiLoader: async () =>
         ({
+          Log: {
+            Level: { NONE: 0, ERROR: 1, WARNING: 2 },
+            setLevel: (lvl: number) => {
+              appliedLogLevels.push(lvl);
+            },
+          },
           Innertube: {
             create: async () => ({
               getInfo: async () => ({
@@ -1243,6 +1250,7 @@ describe('InnerTubeSource', () => {
       onModeration: (m) => moderations.push(m),
     });
 
+    expect(appliedLogLevels).toEqual([1]);
     expect(appliedFilters).toEqual(['LIVE_CHAT']);
     expect(statuses.filter((s) => s.state === 'connected')).toHaveLength(1);
 

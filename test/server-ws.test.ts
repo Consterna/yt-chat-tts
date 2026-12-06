@@ -12,7 +12,7 @@ import { buildServer } from '../src/server/app.js';
 import { ConfigStore } from '../src/shared/db.js';
 import { HybridChatSource } from '../src/sources/hybrid-source.js';
 import type { ChatSource, SourceCallbacks } from '../src/sources/types.js';
-import type { TtsProvider } from '../src/tts/edge-tts-provider.js';
+import type { listEdgeVoices, TtsProvider } from '../src/tts/edge-tts-provider.js';
 import { TtsManager } from '../src/tts/tts-manager.js';
 
 interface NativeWebSocket {
@@ -43,7 +43,11 @@ class FakeObsClient extends EventEmitter implements ObsClientLike {
 }
 
 describe('Server + Runtime + OBS integration', () => {
-  async function createHarness(options?: { obsPassword?: string; heartbeatIntervalMs?: number }) {
+  async function createHarness(options?: {
+    obsPassword?: string;
+    heartbeatIntervalMs?: number;
+    listVoicesFn?: typeof listEdgeVoices;
+  }) {
     let sourceCb: SourceCallbacks | null = null;
     const fakeSource: ChatSource = {
       name: 'mock',
@@ -99,6 +103,7 @@ describe('Server + Runtime + OBS integration', () => {
     const app = await buildServer({
       runtime,
       heartbeatIntervalMs: options?.heartbeatIntervalMs,
+      listVoicesFn: options?.listVoicesFn,
     });
     await runtime.start();
 
@@ -690,6 +695,176 @@ describe('Server + Runtime + OBS integration', () => {
       });
       expect(localhostPatch.statusCode).toBe(200);
       expect(localhostPatch.json().filters.ignoreOwner).toBe(false);
+
+      // 6) DNS rebinding blocked on GET /api/* routes (state, health, voices, audio) too
+      const rebindState = await h.app.inject({
+        method: 'GET',
+        url: '/api/state',
+        headers: { host: `rebind.evil.example:${port}` },
+      });
+      expect(rebindState.statusCode).toBe(403);
+
+      const rebindHealth = await h.app.inject({
+        method: 'GET',
+        url: '/api/health',
+        headers: { host: `rebind.evil.example:${port}` },
+      });
+      expect(rebindHealth.statusCode).toBe(403);
+
+      const rebindAudio = await h.app.inject({
+        method: 'GET',
+        url: '/api/audio/0123456789abcdef',
+        headers: { host: `rebind.evil.example:${port}` },
+      });
+      expect(rebindAudio.statusCode).toBe(403);
+
+      // 7) Scheme mismatch (https:// Origin against plain http:// server) and backslash/whitespace URL quirks blocked
+      const schemeMismatchPatch = await h.app.inject({
+        method: 'PATCH',
+        url: '/api/config',
+        headers: {
+          host: `127.0.0.1:${port}`,
+          origin: `https://127.0.0.1:${port}`,
+          'sec-fetch-site': 'same-origin',
+          'content-type': 'application/json',
+        },
+        payload: JSON.stringify({ tts: { volume: 0.3 } }),
+      });
+      expect(schemeMismatchPatch.statusCode).toBe(403);
+
+      const defaultPortSchemeMismatch = await h.app.inject({
+        method: 'POST',
+        url: '/api/control/skip',
+        headers: {
+          host: '127.0.0.1',
+          origin: 'https://127.0.0.1',
+          'content-type': 'application/json',
+        },
+        payload: '{}',
+      });
+      expect(defaultPortSchemeMismatch.statusCode).toBe(403);
+      expect(await rawWsHandshake(`Origin: https://127.0.0.1:${port}\r\n`)).toContain(
+        '403 Forbidden',
+      );
+
+      const backslashOrigin = await h.app.inject({
+        method: 'POST',
+        url: '/api/control/skip',
+        headers: {
+          host: `127.0.0.1:${port}`,
+          origin: `http://127.0.0.1:${port}\\`,
+          'content-type': 'application/json',
+        },
+        payload: '{}',
+      });
+      expect(backslashOrigin.statusCode).toBe(403);
+
+      const backslashHost = await h.app.inject({
+        method: 'GET',
+        url: '/api/state',
+        headers: { host: `127.0.0.1:${port}\\` },
+      });
+      expect(backslashHost.statusCode).toBe(403);
+
+      const tabOrigin = await h.app.inject({
+        method: 'POST',
+        url: '/api/control/skip',
+        headers: {
+          host: `127.0.0.1:${port}`,
+          origin: `http://127.0.0.1\t:${port}`,
+          'content-type': 'application/json',
+        },
+        payload: '{}',
+      });
+      expect(tabOrigin.statusCode).toBe(403);
+    } finally {
+      await h.app.close();
+      await h.runtime.stop();
+    }
+  });
+
+  it('supports IPv6 loopback ([::1]) while blocking foreign Hosts and avoids caching empty filtered /api/voices', async () => {
+    let voiceCalls = 0;
+    const h = await createHarness({
+      listVoicesFn: async () => {
+        voiceCalls += 1;
+        if (voiceCalls === 1) {
+          // Non-es/en only response must NOT poison cachedVoices with []
+          return [{ ShortName: 'fr-FR-DeniseNeural', Gender: 'Female', Locale: 'fr-FR' }];
+        }
+        return [
+          { ShortName: 'es-CO-GonzaloNeural', Gender: '', Locale: 'es-CO' },
+          { ShortName: 'en-US-AndrewNeural', Gender: 'Male', Locale: 'en-US' },
+        ];
+      },
+    });
+    const address = await h.app.listen({ port: 0, host: '::1' });
+    const port = Number(new URL(address).port);
+
+    try {
+      // 1) IPv6 loopback allowed for matching [::1] Host/Origin, blocked for foreign Host
+      const ipv6State = await fetch(`http://[::1]:${port}/api/state`);
+      expect(ipv6State.status).toBe(200);
+
+      const ipv6Patch = await fetch(`http://[::1]:${port}/api/config`, {
+        method: 'PATCH',
+        headers: {
+          Origin: `http://[::1]:${port}`,
+          'Sec-Fetch-Site': 'same-origin',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ filters: { ignoreOwner: true } }),
+      });
+      expect(ipv6Patch.status).toBe(200);
+
+      const ipv6Rebind = await new Promise<string>((resolve, reject) => {
+        const sock = net.createConnection({ port, host: '::1' }, () => {
+          sock.write(
+            'GET /api/state HTTP/1.1\r\n' +
+              `Host: rebind.evil.example:${port}\r\n` +
+              'Connection: close\r\n\r\n',
+          );
+        });
+        sock.once('data', (chunk) => {
+          sock.destroy();
+          resolve(chunk.toString('utf8'));
+        });
+        sock.once('error', (err) => {
+          sock.destroy();
+          reject(err);
+        });
+      });
+      expect(ipv6Rebind).toContain('403 Forbidden');
+
+      // 2) /api/voices falls back without caching empty array, then caches valid voices and omits empty Gender
+      const firstVoicesRes = await h.app.inject({ method: 'GET', url: '/api/voices' });
+      expect(firstVoicesRes.statusCode).toBe(200);
+      expect(firstVoicesRes.json().voices.length).toBeGreaterThan(0);
+
+      const secondVoicesRes = await h.app.inject({ method: 'GET', url: '/api/voices' });
+      expect(secondVoicesRes.statusCode).toBe(200);
+      const secondVoices = secondVoicesRes.json().voices as Array<{
+        ShortName: string;
+        FriendlyName: string;
+      }>;
+      expect(secondVoices).toEqual([
+        {
+          ShortName: 'es-CO-GonzaloNeural',
+          FriendlyName: 'es-CO-GonzaloNeural',
+          Locale: 'es-CO',
+        },
+        {
+          ShortName: 'en-US-AndrewNeural',
+          FriendlyName: 'en-US-AndrewNeural (Male)',
+          Locale: 'en-US',
+        },
+      ]);
+      expect(voiceCalls).toBe(2);
+
+      // 3rd call served from cache without calling listVoicesFn again
+      const thirdVoicesRes = await h.app.inject({ method: 'GET', url: '/api/voices' });
+      expect(thirdVoicesRes.statusCode).toBe(200);
+      expect(voiceCalls).toBe(2);
     } finally {
       await h.app.close();
       await h.runtime.stop();

@@ -9,6 +9,7 @@ import {
   EdgeTtsProvider,
   formatEdgeVoiceName,
   generateSecMsGecV2,
+  listEdgeVoices,
   resetEdgeDrmStateForTesting,
   SEC_MS_GEC_VERSION,
   type EdgeWebSocketFactory,
@@ -476,6 +477,31 @@ describe('EdgeTtsProvider', () => {
       await new Promise<void>((resolve) => server403.close(() => resolve()));
       resetEdgeDrmStateForTesting();
     }
+  });
+
+  it('recovers from HTTP 403 clock skew in listEdgeVoices() using server Date header', async () => {
+    resetEdgeDrmStateForTesting();
+    const seenUrls: string[] = [];
+    const voices = await listEdgeVoices({
+      timeoutMs: 2_000,
+      fetchFn: async (input) => {
+        seenUrls.push(String(input));
+        if (seenUrls.length === 1) {
+          return new Response('Forbidden', {
+            status: 403,
+            headers: { date: new Date(Date.now() + 600_000).toUTCString() },
+          });
+        }
+        return new Response(
+          JSON.stringify([{ ShortName: 'es-CO-GonzaloNeural', Gender: 'Male', Locale: 'es-CO' }]),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      },
+    });
+    expect(seenUrls).toHaveLength(2);
+    expect(seenUrls[0]).not.toBe(seenUrls[1]);
+    expect(voices).toEqual([{ ShortName: 'es-CO-GonzaloNeural', Gender: 'Male', Locale: 'es-CO' }]);
+    resetEdgeDrmStateForTesting();
   });
 });
 
