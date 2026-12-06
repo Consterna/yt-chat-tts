@@ -41,6 +41,7 @@ describe('Standalone Node event-loop deadline timers', () => {
       import { SapiFallbackProvider } from './src/tts/sapi-fallback.ts';
 
       const provider = new SapiFallbackProvider({
+        platform: 'win32',
         timeoutMs: 60,
         spawnFn: () => ({
           stdin: new PassThrough(),
