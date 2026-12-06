@@ -1163,4 +1163,75 @@ describe('ObsBridge epoch/seq, monitor sync, and exponential backoff', () => {
     expect(obsLogs.some((m) => m.includes('Input has no audio monitor'))).toBe(true);
     await bridge.stop();
   });
+
+  it('reconciles streamAudio to observed OBS monitorType when SetInputAudioMonitorType rejects and re-warns when OBS password changes', async () => {
+    const observedClient = new MockObsClient();
+    observedClient.monitorType = OBS_MONITOR_AND_OUTPUT;
+    const origCall = observedClient.call.bind(observedClient);
+    observedClient.call = async (type: string, data: any) => {
+      if (type === 'SetInputAudioMonitorType') {
+        throw new Error('Cannot change monitor type');
+      }
+      return origCall(type, data);
+    };
+
+    const statusEvents: Array<{ connected: boolean; streamAudio: boolean }> = [];
+    const bridge = new ObsBridge({ clientFactory: () => observedClient });
+    await bridge.start(
+      {
+        enabled: true,
+        url: 'ws://127.0.0.1:4455',
+        password: '',
+        playerInputName: 'Player',
+        signalInputName: 'Signal',
+        streamAudioEnabled: false,
+      },
+      {
+        onConnectionChange: (connected, streamAudio) => {
+          statusEvents.push({ connected, streamAudio });
+        },
+        onHotkeyAction: () => {},
+      },
+    );
+
+    // Must report true (OBS's actual Monitor & Output state) instead of lying that audio is Monitor Only
+    expect(bridge.isStreamAudioEnabled()).toBe(true);
+    expect(statusEvents.at(-1)).toEqual({ connected: true, streamAudio: true });
+    await bridge.stop();
+
+    // Changing obs.password on an offline/auth-failing target must reset hasWarnedOffline so auth failure is reported
+    const authWarnings: string[] = [];
+    const authBridge = new ObsBridge({
+      reconnectMs: 60_000,
+      clientFactory: () => {
+        const client = new MockObsClient();
+        client.connect = async () => {
+          throw new Error('Authentication failed');
+        };
+        return client;
+      },
+    });
+    const baseSettings = {
+      enabled: true,
+      url: 'ws://127.0.0.1:4455',
+      password: 'wrong-1',
+      playerInputName: 'Player',
+      signalInputName: 'Signal',
+      streamAudioEnabled: false,
+    };
+    const callbacks = {
+      onConnectionChange: () => {},
+      onHotkeyAction: () => {},
+      onLog: (level: 'info' | 'warn', message: string) => {
+        if (level === 'warn') {
+          authWarnings.push(message);
+        }
+      },
+    };
+    await authBridge.start(baseSettings, callbacks);
+    expect(authWarnings).toHaveLength(1);
+    await authBridge.start({ ...baseSettings, password: 'wrong-2' }, callbacks);
+    expect(authWarnings).toHaveLength(2);
+    await authBridge.stop();
+  });
 });

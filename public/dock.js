@@ -11,6 +11,7 @@ const els = {
   sourceForm: $('source-form'),
   targetInput: $('target-input'),
   sourceModeSelect: $('source-mode-select'),
+  btnConnect: $('btn-connect'),
   sourceStatusDetail: $('source-status-detail'),
   btnPause: $('btn-pause'),
   btnSkip: $('btn-skip'),
@@ -103,6 +104,7 @@ let currentServerTarget = '';
 let currentServerSourceMode = 'auto';
 let currentSpeech = null;
 let hasConnectedWsOnce = false;
+let sourceSubmitting = false;
 
 const FEED_STATUS_LABELS = {
   queued: 'En cola',
@@ -127,6 +129,7 @@ const FEED_REASON_LABELS = {
   queue_cleared: 'cola vaciada',
   queue_overflow: 'cola saturada',
   queue_full: 'cola llena',
+  playback_error: 'error de reproducción',
 };
 
 function formatFeedStatus(entry) {
@@ -270,7 +273,11 @@ function renderDockNowPlaying(speech) {
     els.dockNowAuthor.textContent = 'Leyendo ahora: En espera';
     els.dockNowMeta.textContent = 'Sin reproducción activa';
     els.dockNowText.textContent = 'Esperando mensajes del chat...';
-    els.btnMuteCurrent?.classList.add('hidden');
+    if (els.btnMuteCurrent) {
+      els.btnMuteCurrent.classList.add('hidden');
+      delete els.btnMuteCurrent.dataset.authorName;
+      delete els.btnMuteCurrent.dataset.authorId;
+    }
     return;
   }
 
@@ -371,10 +378,10 @@ function normalizeHandle(raw) {
     .toLowerCase();
 }
 
-function isUserBlocked(authorName, authorId) {
+function listContainsBlockedEntry(list, authorName, authorId) {
   const normName = normalizeHandle(authorName);
   const normId = (authorId || '').trim().toLowerCase();
-  return currentBlockedUsers.some((entry) => {
+  return list.some((entry) => {
     const rawEntry = String(entry).trim().toLowerCase();
     const normEntry = normalizeHandle(entry);
     return (
@@ -382,6 +389,10 @@ function isUserBlocked(authorName, authorId) {
       (normId && rawEntry && (rawEntry === normId || normEntry === normId))
     );
   });
+}
+
+function isUserBlocked(authorName, authorId) {
+  return listContainsBlockedEntry(currentBlockedUsers, authorName, authorId);
 }
 
 function setMuteButtonState(btn, blocked) {
@@ -413,15 +424,43 @@ function syncMuteButtons() {
 
 function addOptimisticBlockedUser(authorName, authorId) {
   const next = [...currentBlockedUsers];
-  if (authorName && !isUserBlocked(authorName, '')) {
+  const added = [];
+  if (authorName && !listContainsBlockedEntry(next, authorName, '')) {
     next.push(authorName);
+    added.push(authorName);
   }
-  if (authorId && !isUserBlocked('', authorId)) {
+  if (authorId && !listContainsBlockedEntry(next, '', authorId)) {
     next.push(authorId);
+    added.push(authorId);
   }
   currentBlockedUsers = next;
-  setFieldIfClean(els.blockedUsersInput, 'value', currentBlockedUsers.join(', '));
+  if (els.blockedUsersInput) {
+    if (!dirtyFields.has('blocked-users-input')) {
+      els.blockedUsersInput.value = currentBlockedUsers.join(', ');
+    } else if (added.length > 0) {
+      const existingTyped = els.blockedUsersInput.value
+        .split(',')
+        .map((u) => u.trim())
+        .filter(Boolean);
+      for (const entry of added) {
+        if (!listContainsBlockedEntry(existingTyped, entry, entry)) {
+          existingTyped.push(entry);
+        }
+      }
+      els.blockedUsersInput.value = existingTyped.join(', ');
+    }
+  }
   syncMuteButtons();
+}
+
+function rollbackMuteButton(btn, authorName, authorId) {
+  if (
+    btn.dataset.authorName === authorName &&
+    (btn.dataset.authorId || '') === (authorId || '') &&
+    !btn.classList.contains('hidden')
+  ) {
+    setMuteButtonState(btn, isUserBlocked(authorName, authorId));
+  }
 }
 
 async function muteUser(authorName, authorId, btn) {
@@ -442,18 +481,14 @@ async function muteUser(authorName, authorId, btn) {
     if (!res.ok) {
       const err = await res.json().catch(() => ({ error: 'Error al silenciar usuario' }));
       showToast('error', err.error ?? 'Error al silenciar usuario');
-      if (btn.dataset.authorName === authorName && !btn.classList.contains('hidden')) {
-        setMuteButtonState(btn, false);
-      }
+      rollbackMuteButton(btn, authorName, authorId);
       return;
     }
     addOptimisticBlockedUser(authorName, authorId);
     showToast('info', `Usuario "${authorName}" silenciado`);
   } catch {
     showToast('error', 'No se pudo conectar para silenciar usuario');
-    if (btn.dataset.authorName === authorName && !btn.classList.contains('hidden')) {
-      setMuteButtonState(btn, false);
-    }
+    rollbackMuteButton(btn, authorName, authorId);
   }
 }
 
@@ -506,8 +541,9 @@ function createMessageNode(event, bodyText, tagText, options = {}) {
 }
 
 function createFeedNode(entry) {
+  const canMute = Boolean(entry.event?.authorName && entry.event?.authorId !== 'local_tester');
   const node = createMessageNode(entry.event, entry.event.text, formatFeedStatus(entry), {
-    showMuteButton: true,
+    showMuteButton: canMute,
   });
   node.dataset.status = entry.status;
   if (entry.reason) {
@@ -746,31 +782,48 @@ els.testTextInput?.addEventListener('keydown', (event) => {
 
 els.sourceForm?.addEventListener('submit', async (event) => {
   event.preventDefault();
+  if (sourceSubmitting) {
+    return;
+  }
   const target = els.targetInput?.value.trim() ?? '';
   const sourceMode = els.sourceModeSelect?.value ?? 'auto';
+  if (els.targetInput) {
+    els.targetInput.value = target;
+  }
 
   if (!target && sourceMode !== 'mock' && !currentServerTarget) {
     showToast('warn', 'Ingresa una URL, Video ID o @canal de YouTube para conectar');
     return;
   }
 
-  if (target === currentServerTarget && sourceMode === currentServerSourceMode) {
-    const ok = await sendControl('reconnect_source');
-    if (ok) {
+  sourceSubmitting = true;
+  if (els.btnConnect) {
+    els.btnConnect.disabled = true;
+  }
+  try {
+    if (target === currentServerTarget && sourceMode === currentServerSourceMode) {
+      const ok = await sendControl('reconnect_source');
+      if (ok) {
+        for (const id of SOURCE_FORM_FIELD_IDS) {
+          dirtyFields.delete(id);
+        }
+        showToast('info', 'Reconectando al chat en vivo...');
+      }
+      return;
+    }
+
+    const updated = await patchConfig({ target, sourceMode });
+    if (updated) {
       for (const id of SOURCE_FORM_FIELD_IDS) {
         dirtyFields.delete(id);
       }
-      showToast('info', 'Reconectando al chat en vivo...');
+      applyConfigToForm(updated, Boolean(updated.hasObsPassword));
     }
-    return;
-  }
-
-  const updated = await patchConfig({ target, sourceMode });
-  if (updated) {
-    for (const id of SOURCE_FORM_FIELD_IDS) {
-      dirtyFields.delete(id);
+  } finally {
+    sourceSubmitting = false;
+    if (els.btnConnect) {
+      els.btnConnect.disabled = false;
     }
-    applyConfigToForm(updated, Boolean(updated.hasObsPassword));
   }
 });
 
@@ -962,6 +1015,7 @@ function connectWs() {
 
   ws.addEventListener('close', () => {
     setPill(els.pillSource, 'Socket: Reconectando...', 'warn');
+    renderDockNowPlaying(null);
     if (reconnectTimer) clearTimeout(reconnectTimer);
     reconnectTimer = setTimeout(connectWs, 2_000);
   });

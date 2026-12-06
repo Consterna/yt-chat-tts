@@ -96,6 +96,7 @@ export class ObsBridge {
     const targetChanged =
       !this.settings ||
       this.settings.url !== settings.url ||
+      this.settings.password !== settings.password ||
       (!this.settings.enabled && settings.enabled);
     await this.stopInternal();
     if (myStartEpoch !== this.startEpoch) {
@@ -434,11 +435,13 @@ export class ObsBridge {
   ): Promise<void> {
     const desiredType = this.streamAudio ? OBS_MONITOR_AND_OUTPUT : OBS_MONITOR_ONLY;
     let shouldSet: boolean;
+    let observedMonitorType: string | undefined;
     try {
       const current = await client.call('GetInputAudioMonitorType', {
         inputName: settings.playerInputName,
       });
-      shouldSet = current?.monitorType !== desiredType;
+      observedMonitorType = current?.monitorType;
+      shouldSet = observedMonitorType !== desiredType;
     } catch {
       // Fall back to applying desired monitor type directly when GetInputAudioMonitorType fails
       shouldSet = true;
@@ -454,6 +457,15 @@ export class ObsBridge {
         monitorType: desiredType,
       });
     } catch (err) {
+      if (
+        observedMonitorType === OBS_MONITOR_AND_OUTPUT ||
+        observedMonitorType === OBS_MONITOR_ONLY
+      ) {
+        this.streamAudio = observedMonitorType === OBS_MONITOR_AND_OUTPUT;
+        if (this.settings) {
+          this.settings = { ...this.settings, streamAudioEnabled: this.streamAudio };
+        }
+      }
       const msg = err instanceof Error ? err.message : String(err);
       this.callbacks?.onLog?.(
         'warn',

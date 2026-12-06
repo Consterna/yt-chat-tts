@@ -426,4 +426,237 @@ test.describe('YT Chat TTS Dock & Player E2E', () => {
     await player1.close();
     await context.close();
   });
+
+  test('enforces transparent OBS overlay without toast leaks, guards localStorage errors, hides local_tester mute, preserves dirty blockedUsers on mute, accepts integer cooldowns, and handles WS fallback/reconnect cleanly', async ({
+    browser,
+  }) => {
+    const context = await browser.newContext();
+    const consoleErrors: string[] = [];
+    const failedResponses: string[] = [];
+
+    const dockPage = await context.newPage();
+    dockPage.on('pageerror', (err) => consoleErrors.push(`dock pageerror: ${err.message}`));
+    dockPage.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(`dock console: ${msg.text()}`);
+    });
+    dockPage.on('response', (res) => {
+      if (res.status() >= 400) failedResponses.push(`${res.status()} ${res.url()}`);
+    });
+
+    // Simulate restricted embedded CEF profile where window.localStorage throws SecurityError
+    const overlayPage = await context.newPage();
+    await overlayPage.addInitScript(() => {
+      Object.defineProperty(globalThis, 'localStorage', {
+        get() {
+          throw new DOMException('Storage blocked', 'SecurityError');
+        },
+        configurable: true,
+      });
+    });
+    overlayPage.on('pageerror', (err) => consoleErrors.push(`overlay pageerror: ${err.message}`));
+    overlayPage.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(`overlay console: ${msg.text()}`);
+    });
+    overlayPage.on('response', (res) => {
+      if (res.status() >= 400) failedResponses.push(`${res.status()} ${res.url()}`);
+    });
+
+    await dockPage.goto('/dock');
+    await expect(dockPage.locator('#pill-source')).toContainText('mock: connected');
+
+    await overlayPage.goto('/player?overlay=1');
+    await expect(overlayPage.locator('#player-ws-pill')).toHaveText('Reproductor Conectado');
+
+    // Both <html> and <body> must be genuinely transparent for OBS Browser Source compositing
+    const bgColors = await overlayPage.evaluate(() => ({
+      htmlBg: (globalThis as any).getComputedStyle((globalThis as any).document.documentElement)
+        .backgroundColor as string,
+      bodyBg: (globalThis as any).getComputedStyle((globalThis as any).document.body)
+        .backgroundColor as string,
+    }));
+    expect(bgColors.htmlBg).toBe('rgba(0, 0, 0, 0)');
+    expect(bgColors.bodyBg).toBe('rgba(0, 0, 0, 0)');
+
+    const overlayAxe = await new AxeBuilder({ page: overlayPage }).analyze();
+    expect(overlayAxe.violations).toEqual([]);
+
+    // Trigger server-wide operational toast and verify ?overlay=1 never leaks it onto stream
+    await dockPage.locator('#btn-stream-audio').click();
+    await expect(dockPage.locator('#toast-message')).toContainText(/Preferencia guardada|OBS/);
+    const overlayToastDisplay = await overlayPage.evaluate(() => {
+      const g = globalThis as any;
+      const el = g.document.getElementById('toast');
+      return {
+        display: el ? (g.getComputedStyle(el).display as string) : '',
+        open: el ? Boolean(el.matches(':popover-open')) : false,
+      };
+    });
+    expect(overlayToastDisplay.display).toBe('none');
+    expect(overlayToastDisplay.open).toBe(false);
+    // Toggle back to Solo Audífonos
+    await dockPage.locator('#btn-stream-audio').click();
+
+    // Local test speech must NOT render a "Silenciar" button in #feed-list or #dock-now-playing
+    await dockPage.locator('#btn-clear').click();
+    await dockPage.locator('#test-text-input').fill('Prueba sin boton silenciar en historial');
+    await dockPage.locator('#btn-test-speech').click();
+    await expect(dockPage.locator('#feed-list')).toContainText(
+      'Prueba sin boton silenciar en historial',
+      { timeout: 10_000 },
+    );
+    await expect(
+      dockPage.locator('#feed-list .btn-mute-user[data-author-id="local_tester"]'),
+    ).toHaveCount(0);
+
+    // Wait for a real mock chat message so we can test dirty #blocked-users-input + 1-click mute + integer cooldown
+    const firstMuteBtn = dockPage.locator('#feed-list .btn-mute-user:not([disabled])').first();
+    await expect(firstMuteBtn).toBeVisible({ timeout: 8_000 });
+    const targetAuthor = (await firstMuteBtn.getAttribute('data-author-name')) ?? '';
+    expect(targetAuthor.length).toBeGreaterThan(0);
+
+    await dockPage.locator('#heading-settings').click();
+    const prevBlockedValue = await dockPage.locator('#blocked-users-input').inputValue();
+    await dockPage.locator('#blocked-users-input').fill(`${prevBlockedValue}, ManualDirtyUser`);
+    await dockPage.locator('#cooldown-input').fill('250');
+
+    // Click 1-click mute while #blocked-users-input is dirty, then save settings: BOTH must persist
+    await dockPage
+      .locator(`#feed-list .btn-mute-user[data-author-name="${targetAuthor.replace(/"/g, '\\"')}"]`)
+      .first()
+      .click();
+    await dockPage.locator('#btn-save-settings').click();
+    await expect(dockPage.locator('#toast-message')).toContainText('Configuración guardada');
+
+    const savedState = await (await dockPage.request.get('/api/state')).json();
+    expect(savedState.config.filters.cooldownMs).toBe(250);
+    expect(savedState.config.filters.blockedUsers).toContain('ManualDirtyUser');
+    expect(savedState.config.filters.blockedUsers).toContain(targetAuthor);
+
+    // Simulate WS disconnect on /dock and verify HTTP fallback rollback on 500 + success on 200
+    const httpDock = await context.newPage();
+    httpDock.on('pageerror', (err) => consoleErrors.push(`httpDock pageerror: ${err.message}`));
+    // Block WebSocket upgrade so httpDock exercises the HTTP control fallback path cleanly
+    await httpDock.routeWebSocket('**/ws**', (ws) => {
+      ws.close();
+    });
+    let httpMuteFailOnce = true;
+    await httpDock.route('**/api/control/mute_user', async (route) => {
+      if (httpMuteFailOnce) {
+        httpMuteFailOnce = false;
+        await route.fulfill({
+          status: 500,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: 'Error simulado HTTP mute' }),
+        });
+      } else {
+        await route.continue();
+      }
+    });
+    await httpDock.goto('/dock');
+    await expect(httpDock.locator('#pill-source')).toContainText(/Reconectando|Error/);
+    // Inject a synthetic feed card matching the DOM structure to test rollback + retry over HTTP fallback
+    await httpDock.evaluate(() => {
+      const g = globalThis as any;
+      const btn = g.document.getElementById('btn-mute-current');
+      if (btn) {
+        btn.classList.remove('hidden');
+        btn.dataset.authorName = 'HttpFallbackUser';
+        btn.dataset.authorId = 'UC_HTTP_1';
+        btn.disabled = false;
+        btn.textContent = 'Silenciar';
+      }
+    });
+    // First click hits 500 -> rolls back to enabled "Silenciar"
+    await httpDock.locator('#btn-mute-current').click();
+    await expect(httpDock.locator('#toast-message')).toContainText('Error simulado HTTP mute');
+    await expect(httpDock.locator('#btn-mute-current')).toBeEnabled();
+    await expect(httpDock.locator('#btn-mute-current')).toHaveText('Silenciar');
+    // Second click succeeds over HTTP -> marks "Silenciado" and persists on server
+    await httpDock.locator('#btn-mute-current').click();
+    await expect(httpDock.locator('#btn-mute-current')).toBeDisabled();
+    await expect(httpDock.locator('#btn-mute-current')).toHaveText('Silenciado');
+    const stateAfterHttpMute = await (await dockPage.request.get('/api/state')).json();
+    expect(stateAfterHttpMute.config.filters.blockedUsers).toContain('HttpFallbackUser');
+
+    // Verify /player buffers playback_ended across transient WS drop without replaying the finished speech
+    const reconnectPlayer = await context.newPage();
+    reconnectPlayer.on('pageerror', (err) =>
+      consoleErrors.push(`reconnectPlayer pageerror: ${err.message}`),
+    );
+    const serverSockets: Array<{ close: () => void }> = [];
+    const sentFrames: string[] = [];
+    await reconnectPlayer.routeWebSocket('**/ws**', (ws) => {
+      const server = ws.connectToServer();
+      serverSockets.push(ws);
+      ws.onMessage((msg) => {
+        const text = typeof msg === 'string' ? msg : msg.toString('utf8');
+        sentFrames.push(text);
+        server.send(msg);
+      });
+      server.onMessage((msg) => {
+        ws.send(msg);
+      });
+    });
+    await reconnectPlayer.goto('/player');
+    await expect(reconnectPlayer.locator('#player-ws-pill')).toHaveText('Reproductor Conectado');
+    // Close overlayPage so reconnectPlayer is the sole player
+    await overlayPage.close();
+
+    // Pause audio playback locally, trigger a test speech, drop WS, dispatch 'ended' while offline, then let WS reconnect
+    await dockPage.locator('#btn-clear').click();
+    await dockPage.locator('#test-text-input').fill('Prueba reconexion sin eco ni repeticion');
+    await dockPage.locator('#btn-test-speech').click();
+    await expect(reconnectPlayer.locator('#now-playing-card')).toHaveAttribute(
+      'data-active',
+      'true',
+      { timeout: 10_000 },
+    );
+
+    const finishedSrc = await reconnectPlayer.evaluate(() => {
+      const g = globalThis as any;
+      const audio = g.document.getElementById('tts-audio');
+      const targetSrc = String(audio.src || '');
+      let sameSrcReplays = 0;
+      const origPlay = audio.play.bind(audio);
+      audio.play = (...args: unknown[]) => {
+        if (String(audio.src || '') === targetSrc) {
+          sameSrcReplays += 1;
+        }
+        return origPlay(...args);
+      };
+      g.__getSameSrcReplayCount = () => sameSrcReplays;
+      return targetSrc;
+    });
+    expect(finishedSrc).toContain('/api/audio/');
+
+    // Drop WS, then fire 'ended' while WS is disconnected
+    serverSockets.at(-1)?.close();
+    await expect(reconnectPlayer.locator('#player-ws-pill')).toHaveText('Reconectando...', {
+      timeout: 5_000,
+    });
+    await reconnectPlayer.evaluate(() => {
+      const g = globalThis as any;
+      const audio = g.document.getElementById('tts-audio');
+      audio.dispatchEvent(new g.Event('ended'));
+    });
+
+    // Wait for automatic 2s WS reconnect and verify buffered playback_ended flushed without replaying
+    await expect(reconnectPlayer.locator('#player-ws-pill')).toHaveText('Reproductor Conectado', {
+      timeout: 8_000,
+    });
+    await expect
+      .poll(() => sentFrames.some((f) => f.includes('"type":"playback_ended"')), { timeout: 5_000 })
+      .toBe(true);
+    const replayCount = await reconnectPlayer.evaluate(
+      () => (globalThis as any).__getSameSrcReplayCount() as number,
+    );
+    expect(replayCount).toBe(0);
+
+    expect(consoleErrors).toEqual([]);
+    expect(failedResponses).toEqual([]);
+
+    await reconnectPlayer.close();
+    await httpDock.close();
+    await context.close();
+  });
 });

@@ -85,8 +85,9 @@ function script_defaults(settings)
 end
 
 function script_update(settings)
-  local configured = obs.obs_data_get_string(settings, "signal_source_name")
-  local next_name = (configured ~= nil and configured ~= "") and configured or SIGNAL_SOURCE_DEFAULT
+  local configured = obs.obs_data_get_string(settings, "signal_source_name") or ""
+  local trimmed = configured:match("^%s*(.-)%s*$") or ""
+  local next_name = trimmed ~= "" and trimmed or SIGNAL_SOURCE_DEFAULT
   if next_name ~= signal_source_name then
     if signal_source ~= nil then
       obs.obs_source_release(signal_source)

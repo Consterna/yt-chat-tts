@@ -486,12 +486,11 @@ export class RuntimeController {
 
     const removed = this.queue.removeByUser(trimmedName, trimmedId || undefined);
     for (const item of removed) {
-      const existing = this.recentMessages.toArray().findLast((e) => e.event.id === item.event.id);
-      if (existing) {
-        existing.status = 'filtered';
-        existing.reason = 'blocked_user';
-        this.broadcast({ type: 'chat_message', payload: existing });
-      }
+      this.recordAndBroadcastMessage({
+        event: item.event,
+        status: 'filtered',
+        reason: 'blocked_user',
+      });
     }
 
     this.broadcast({

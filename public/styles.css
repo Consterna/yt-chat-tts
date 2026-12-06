@@ -503,6 +503,7 @@ details summary {
 }
 
 /* Player view layout */
+html.player-page,
 body.player-page {
   background: transparent;
 }
@@ -533,6 +534,11 @@ body.player-page {
 .now-playing-card[data-priority='superchat'] {
   border-color: var(--superchat-border);
   background: var(--superchat-bg);
+}
+
+.now-playing-card[data-priority='member'] {
+  border-color: var(--member-border);
+  background: var(--member-bg);
 }
 
 .now-playing-text {
@@ -632,8 +638,21 @@ body.player-page {
   background: var(--member-bg);
 }
 
-body.player-overlay .top-bar,
+body.player-overlay .top-bar {
+  position: absolute;
+  inline-size: 0;
+  block-size: 0;
+  overflow: hidden;
+  padding: 0;
+  margin: 0;
+  border: 0;
+}
+
 body.player-overlay #sink-panel,
 body.player-overlay .now-playing-card[data-active='false'] {
   display: none;
+}
+
+body.player-overlay #toast {
+  display: none !important;
 }
