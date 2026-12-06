@@ -543,7 +543,6 @@ export async function listEdgeVoices(options?: {
     timeoutMs > 0 && Number.isFinite(timeoutMs)
       ? setTimeout(() => controller.abort(), timeoutMs)
       : undefined;
-  timer?.unref?.();
 
   const requestOnce = async (): Promise<Response> => {
     const url = `${VOICE_LIST_URL}&Sec-MS-GEC=${generateSecMsGecV2()}&Sec-MS-GEC-Version=${SEC_MS_GEC_VERSION}`;
@@ -692,7 +691,6 @@ export class EdgeTtsProvider implements TtsProvider {
     const onExternalAbort = () => probeAbort.abort();
     externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
     const timer = setTimeout(() => probeAbort.abort(), probeTimeoutMs);
-    timer.unref?.();
 
     try {
       const res = await this.fetchFn(VOICE_LIST_URL, {
@@ -950,7 +948,6 @@ export class EdgeTtsProvider implements TtsProvider {
           err.name = 'TimeoutError';
           finishReject(err);
         }, effectiveTimeoutMs);
-        timeoutId.unref?.();
       }
     });
 
@@ -1012,7 +1009,6 @@ export class EdgeTtsProvider implements TtsProvider {
         err.name = 'TimeoutError';
         rejectCancel?.(err);
       }, this.timeoutMs);
-      timeoutId.unref?.();
     }
 
     const chunks: Buffer[] = [];

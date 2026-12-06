@@ -372,7 +372,6 @@ export class SapiFallbackProvider implements TtsProvider {
               timeoutErr.name = 'TimeoutError';
               reject(timeoutErr);
             }, this.timeoutMs);
-            timeoutTimer.unref?.();
           }
 
           this.pendingRequests.set(reqId, {

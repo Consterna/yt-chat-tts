@@ -616,7 +616,6 @@ export class GrpcOfficialSource implements ChatSource {
       this.fetchTimeoutMs > 0 && Number.isFinite(this.fetchTimeoutMs)
         ? setTimeout(() => reqAbort.abort(), this.fetchTimeoutMs)
         : undefined;
-    timer?.unref?.();
 
     const raceWithAbort = <T>(promise: Promise<T>): Promise<T> => {
       promise.catch(() => undefined);

@@ -368,7 +368,6 @@ function awaitWithAbort<T>(
         cleanup();
         reject(new Error(timeoutMessage));
       }, timeoutMs);
-      timer.unref?.();
     }
 
     promise.then(

@@ -168,7 +168,6 @@ export class ObsBridge {
             return;
           }
           timer = setTimeout(done, timeoutMs);
-          timer.unref?.();
         });
       });
     } finally {
@@ -378,7 +377,6 @@ export class ObsBridge {
               cleanup();
               reject(new Error(`OBS WebSocket timeout tras ${this.connectTimeoutMs}ms`));
             }, this.connectTimeoutMs);
-            timeoutTimer.unref?.();
           });
         }
       });
