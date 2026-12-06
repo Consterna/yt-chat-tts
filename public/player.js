@@ -18,14 +18,57 @@ const els = {
   toastClose: $('toast-close'),
 };
 
+function safeGetStorage(key) {
+  try {
+    return localStorage.getItem(key) || '';
+  } catch {
+    return '';
+  }
+}
+
+function safeSetStorage(key, value) {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // Ignore storage restriction errors in embedded/private contexts
+  }
+}
+
+const isOverlayMode = new URLSearchParams(location.search).get('overlay') === '1';
+if (isOverlayMode) {
+  document.body.classList.add('player-overlay');
+}
+
 let ws = null;
 let reconnectTimer = null;
+let toastTimer = null;
 let currentSpeech = null;
+let activeAudioItemId = null;
 let pendingAutoplaySpeech = null;
-let selectedSinkId = localStorage.getItem('yt_chat_tts_sink_id') || '';
+let playbackGen = 0;
+let currentVolume = 1;
+let selectedSinkId = safeGetStorage('yt_chat_tts_sink_id');
+let pendingPlaybackReport = null;
+let lastCompletedItemId = null;
+
+function hideToast() {
+  if (toastTimer) {
+    clearTimeout(toastTimer);
+    toastTimer = null;
+  }
+  if (!els.toast) return;
+  els.toast.classList.remove('toast-open');
+  try {
+    if (els.toast.matches(':popover-open')) {
+      els.toast.hidePopover();
+    }
+  } catch {
+    // Ignore hide failure
+  }
+}
 
 function showToast(level, message) {
-  if (!els.toast || !els.toastMessage) return;
+  if (isOverlayMode || !els.toast || !els.toastMessage) return;
   els.toast.dataset.level = level;
   els.toastMessage.textContent = message;
   try {
@@ -33,21 +76,32 @@ function showToast(level, message) {
       els.toast.showPopover();
     }
   } catch {
-    // Ignore unsupported popover environment
+    els.toast.classList.add('toast-open');
   }
+  if (toastTimer) {
+    clearTimeout(toastTimer);
+  }
+  toastTimer = setTimeout(hideToast, 5_000);
 }
 
-els.toastClose?.addEventListener('click', () => {
-  try {
-    els.toast.hidePopover();
-  } catch {
-    // Ignore hide failure
-  }
-});
+els.toastClose?.addEventListener('click', hideToast);
 
 function sendWs(msg) {
   if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify(msg));
+    return true;
+  }
+  return false;
+}
+
+function reportPlaybackResult(report) {
+  lastCompletedItemId = report.itemId;
+  if (sendWs(report)) {
+    if (pendingPlaybackReport && pendingPlaybackReport.itemId === report.itemId) {
+      pendingPlaybackReport = null;
+    }
+  } else {
+    pendingPlaybackReport = report;
   }
 }
 
@@ -74,7 +128,7 @@ function renderNowPlaying(speech) {
   els.nowAuthor.textContent = ev.amountDisplay
     ? `${ev.authorName} (${ev.amountDisplay})`
     : ev.authorName;
-  els.nowProvider.textContent = `Motor: ${speech.provider.toUpperCase()}`;
+  els.nowProvider.textContent = `Motor: ${String(speech.provider || 'tts').toUpperCase()}`;
   els.nowText.textContent = speech.item.spokenText;
 }
 
@@ -91,16 +145,33 @@ async function applySinkIdIfSupported() {
 
 async function playSpeech(speech) {
   if (!els.audio || !speech) return;
+  const myGen = ++playbackGen;
+  lastCompletedItemId = null;
+  pendingPlaybackReport = null;
   currentSpeech = speech;
+  activeAudioItemId = null;
   pendingAutoplaySpeech = null;
+  els.audio.pause();
   renderNowPlaying(speech);
   await applySinkIdIfSupported();
 
+  if (myGen !== playbackGen || !currentSpeech || currentSpeech.item.id !== speech.item.id) {
+    return;
+  }
+
+  activeAudioItemId = speech.item.id;
+  els.audio.volume = currentVolume;
   els.audio.src = speech.audioUrl;
   try {
     await els.audio.play();
+    if (myGen !== playbackGen) {
+      return;
+    }
     els.autoplayBanner?.classList.add('hidden');
   } catch (err) {
+    if (myGen !== playbackGen || (err && err.name === 'AbortError')) {
+      return;
+    }
     const isBlocked = err && err.name === 'NotAllowedError';
     if (isBlocked) {
       pendingAutoplaySpeech = speech;
@@ -108,8 +179,12 @@ async function playSpeech(speech) {
       return;
     }
     const reason = err instanceof Error ? err.message : 'Error al reproducir audio';
+    if (!currentSpeech || currentSpeech.item.id !== speech.item.id) {
+      return;
+    }
     showToast('warn', reason);
-    sendWs({ type: 'playback_error', itemId: speech.item.id, reason });
+    reportPlaybackResult({ type: 'playback_error', itemId: speech.item.id, reason });
+    activeAudioItemId = null;
     currentSpeech = null;
     renderNowPlaying(null);
   }
@@ -117,33 +192,51 @@ async function playSpeech(speech) {
 
 function stopCurrentPlayback(itemId) {
   if (itemId && currentSpeech && currentSpeech.item.id !== itemId) {
+    if (itemId === lastCompletedItemId) {
+      lastCompletedItemId = null;
+    }
+    if (pendingPlaybackReport && pendingPlaybackReport.itemId === itemId) {
+      pendingPlaybackReport = null;
+    }
     return;
   }
+  if (!itemId || itemId === lastCompletedItemId) {
+    lastCompletedItemId = null;
+  }
+  if (!itemId || (pendingPlaybackReport && pendingPlaybackReport.itemId === itemId)) {
+    pendingPlaybackReport = null;
+  }
+  playbackGen += 1;
+  pendingAutoplaySpeech = null;
+  activeAudioItemId = null;
+  currentSpeech = null;
+  els.autoplayBanner?.classList.add('hidden');
+  renderNowPlaying(null);
   if (els.audio) {
     els.audio.pause();
     els.audio.removeAttribute('src');
     els.audio.load();
   }
-  pendingAutoplaySpeech = null;
-  currentSpeech = null;
-  renderNowPlaying(null);
 }
 
 els.audio?.addEventListener('ended', () => {
   const finished = currentSpeech;
+  if (!finished || activeAudioItemId !== finished.item.id) {
+    return;
+  }
+  activeAudioItemId = null;
   currentSpeech = null;
   renderNowPlaying(null);
-  if (finished) {
-    sendWs({ type: 'playback_ended', itemId: finished.item.id });
-  }
+  reportPlaybackResult({ type: 'playback_ended', itemId: finished.item.id });
 });
 
 els.audio?.addEventListener('error', () => {
   const failed = currentSpeech;
-  if (!failed) return;
+  if (!failed || activeAudioItemId !== failed.item.id || !els.audio?.getAttribute('src')) return;
+  activeAudioItemId = null;
   currentSpeech = null;
   renderNowPlaying(null);
-  sendWs({
+  reportPlaybackResult({
     type: 'playback_error',
     itemId: failed.item.id,
     reason: 'No se pudo decodificar el audio TTS',
@@ -184,7 +277,7 @@ async function initSinkSelectorOutsideObs() {
       opt.textContent = dev.label || `Salida (${dev.deviceId.slice(0, 8)})`;
       els.sinkSelect.appendChild(opt);
     }
-    if (selectedSinkId) {
+    if (selectedSinkId && outputs.some((dev) => dev.deviceId === selectedSinkId)) {
       els.sinkSelect.value = selectedSinkId;
     }
   } catch {
@@ -194,7 +287,7 @@ async function initSinkSelectorOutsideObs() {
 
 els.sinkSelect?.addEventListener('change', () => {
   selectedSinkId = els.sinkSelect.value;
-  localStorage.setItem('yt_chat_tts_sink_id', selectedSinkId);
+  safeSetStorage('yt_chat_tts_sink_id', selectedSinkId);
   void applySinkIdIfSupported();
 });
 
@@ -218,6 +311,9 @@ function connectWs() {
       els.wsPill.textContent = 'Reproductor Conectado';
       els.wsPill.dataset.tone = 'ok';
     }
+    if (pendingPlaybackReport && sendWs(pendingPlaybackReport)) {
+      pendingPlaybackReport = null;
+    }
   });
 
   ws.addEventListener('message', (ev) => {
@@ -231,20 +327,34 @@ function connectWs() {
     switch (msg.type) {
       case 'snapshot': {
         const snap = msg.payload;
-        if (els.audio && typeof snap.config?.tts?.volume === 'number') {
-          els.audio.volume = snap.config.tts.volume;
+        if (typeof snap.config?.tts?.volume === 'number') {
+          currentVolume = Math.min(1, Math.max(0, snap.config.tts.volume));
+          if (els.audio) {
+            els.audio.volume = currentVolume;
+          }
         }
         updateRoutePill(snap.obsStreamAudio);
-        if (
-          snap.currentSpeech &&
-          (!currentSpeech || currentSpeech.item.id !== snap.currentSpeech.item.id)
-        ) {
-          void playSpeech(snap.currentSpeech);
+        if (snap.currentSpeech) {
+          if (snap.currentSpeech.item.id === lastCompletedItemId) {
+            if (pendingPlaybackReport && sendWs(pendingPlaybackReport)) {
+              pendingPlaybackReport = null;
+            }
+          } else if (!currentSpeech || currentSpeech.item.id !== snap.currentSpeech.item.id) {
+            void playSpeech(snap.currentSpeech);
+          }
+        } else {
+          lastCompletedItemId = null;
+          pendingPlaybackReport = null;
+          if (currentSpeech) {
+            stopCurrentPlayback();
+          }
         }
         break;
       }
       case 'play_audio':
-        void playSpeech(msg.payload);
+        if (msg.payload?.item?.id !== lastCompletedItemId) {
+          void playSpeech(msg.payload);
+        }
         break;
       case 'stop_audio':
         stopCurrentPlayback(msg.payload?.itemId);
@@ -257,6 +367,13 @@ function connectWs() {
         break;
       default:
         break;
+    }
+  });
+
+  ws.addEventListener('error', () => {
+    if (els.wsPill) {
+      els.wsPill.textContent = 'Error de conexión';
+      els.wsPill.dataset.tone = 'warn';
     }
   });
 

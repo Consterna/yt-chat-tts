@@ -1,0 +1,8 @@
+dist
+coverage
+node_modules
+package-lock.json
+playwright-report
+test-results
+*.sqlite*
+.agents

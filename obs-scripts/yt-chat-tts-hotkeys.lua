@@ -3,6 +3,10 @@ obs = obslua
 local SIGNAL_SOURCE_DEFAULT = "YT Chat TTS Signal"
 local signal_source_name = SIGNAL_SOURCE_DEFAULT
 local signal_seq = 0
+local signal_source = nil
+
+math.randomseed(os.time())
+local signal_epoch = string.format("%d-%06d", os.time(), math.random(0, 999999))
 
 local HOTKEYS = {
   { id = "yt_chat_tts_pause_resume", label = "YT Chat TTS: Pause / Resume", action = "pause_resume" },
@@ -14,18 +18,28 @@ local HOTKEYS = {
 local registered_hotkeys = {}
 
 local function ensure_signal_source()
+  if signal_source ~= nil then
+    if obs.obs_source_removed(signal_source) then
+      obs.obs_source_release(signal_source)
+      signal_source = nil
+    else
+      return signal_source
+    end
+  end
+
   local source = obs.obs_get_source_by_name(signal_source_name)
   if source ~= nil then
-    return source
+    signal_source = source
+    return signal_source
   end
 
   local settings = obs.obs_data_create()
   obs.obs_data_set_int(settings, "color", 0)
   obs.obs_data_set_int(settings, "width", 2)
   obs.obs_data_set_int(settings, "height", 2)
-  source = obs.obs_source_create("color_source_v3", signal_source_name, settings, nil)
+  signal_source = obs.obs_source_create("color_source_v3", signal_source_name, settings, nil)
   obs.obs_data_release(settings)
-  return source
+  return signal_source
 end
 
 local function emit_signal(action)
@@ -36,11 +50,11 @@ local function emit_signal(action)
 
   signal_seq = signal_seq + 1
   local settings = obs.obs_data_create()
+  obs.obs_data_set_string(settings, "epoch", signal_epoch)
   obs.obs_data_set_string(settings, "yt_tts_action", action)
   obs.obs_data_set_int(settings, "seq", signal_seq)
   obs.obs_source_update(source, settings)
   obs.obs_data_release(settings)
-  obs.obs_source_release(source)
 end
 
 local function make_callback(action)
@@ -71,11 +85,15 @@ function script_defaults(settings)
 end
 
 function script_update(settings)
-  local configured = obs.obs_data_get_string(settings, "signal_source_name")
-  if configured ~= nil and configured ~= "" then
-    signal_source_name = configured
-  else
-    signal_source_name = SIGNAL_SOURCE_DEFAULT
+  local configured = obs.obs_data_get_string(settings, "signal_source_name") or ""
+  local trimmed = configured:match("^%s*(.-)%s*$") or ""
+  local next_name = trimmed ~= "" and trimmed or SIGNAL_SOURCE_DEFAULT
+  if next_name ~= signal_source_name then
+    if signal_source ~= nil then
+      obs.obs_source_release(signal_source)
+      signal_source = nil
+    end
+    signal_source_name = next_name
   end
 end
 
@@ -110,4 +128,9 @@ function script_unload()
     end
   end
   registered_hotkeys = {}
+
+  if signal_source ~= nil then
+    obs.obs_source_release(signal_source)
+    signal_source = nil
+  end
 end

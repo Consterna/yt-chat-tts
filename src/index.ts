@@ -1,9 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { ObsBridge } from './obs/obs-bridge.js';
 import { RuntimeController } from './pipeline/runtime.js';
 import { buildServer } from './server/app.js';
 import { ConfigStore } from './shared/db.js';
+import { parseCliArgs, resolveEnvDefaults } from './shared/schemas.js';
 import { HybridChatSource } from './sources/hybrid-source.js';
 import { TtsManager } from './tts/tts-manager.js';
 
@@ -14,79 +16,79 @@ function loadDotEnvIfPresent(): void {
   }
   try {
     process.loadEnvFile(envPath);
-  } catch {
-    // Ignore malformed .env file
+  } catch (err) {
+    console.warn(
+      'Advertencia: no se pudo cargar el archivo .env:',
+      err instanceof Error ? err.message : err,
+    );
   }
 }
 
-interface CliArgs {
-  mockChat: boolean;
-  port: number;
-  host: string;
-  target: string | undefined;
+export function isMainModule(): boolean {
+  if (!process.argv[1]) {
+    return false;
+  }
+  try {
+    const scriptPath = fs.realpathSync(process.argv[1]);
+    const modulePath = fs.realpathSync(fileURLToPath(import.meta.url));
+    return scriptPath === modulePath;
+  } catch {
+    return false;
+  }
 }
 
-function parseArgs(argv: string[]): CliArgs {
-  let mockChat = false;
-  let port = Number(process.env.PORT ?? 3200);
-  let host = process.env.HOST ?? '127.0.0.1';
-  let target = process.env.YOUTUBE_TARGET || undefined;
+export async function closeServerWithTimeout(
+  server: { close(): Promise<unknown> },
+  timeoutMs = 3_000,
+): Promise<void> {
+  const closePromise = Promise.resolve()
+    .then(() => server.close())
+    .catch(() => undefined);
 
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg === '--mock-chat') {
-      mockChat = true;
-    } else if (arg === '--port' && argv[i + 1]) {
-      port = Number(argv[i + 1]);
-      i += 1;
-    } else if (arg === '--host' && argv[i + 1]) {
-      host = argv[i + 1]!;
-      i += 1;
-    } else if (arg === '--target' && argv[i + 1]) {
-      target = argv[i + 1]!;
-      i += 1;
+  if (!(timeoutMs > 0 && Number.isFinite(timeoutMs))) {
+    await closePromise;
+    return;
+  }
+
+  let closeTimeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      closePromise,
+      new Promise<void>((resolve) => {
+        closeTimeout = setTimeout(resolve, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (closeTimeout !== undefined) {
+      clearTimeout(closeTimeout);
     }
   }
-
-  return { mockChat, port, host, target };
 }
 
-async function main(): Promise<void> {
+export async function main(): Promise<void> {
   loadDotEnvIfPresent();
-  const cli = parseArgs(process.argv.slice(2));
-  const dataDir = path.resolve(process.cwd(), process.env.DATA_DIR ?? './data');
+  const rawArgs = process.argv.slice(2);
+  const cli = parseCliArgs(rawArgs, process.env);
+  const hasExplicitTargetFlag = rawArgs.some(
+    (arg) => arg === '--target' || arg.startsWith('--target='),
+  );
+  const envDefaults = resolveEnvDefaults(process.env);
+  const dataDir = path.resolve(process.cwd(), envDefaults.dataDir);
   const dbPath = cli.mockChat ? ':memory:' : path.join(dataDir, 'yt-chat-tts.sqlite');
 
   const configStore = new ConfigStore({
     dbPath,
     envDefaults: {
-      target: cli.target ?? '',
-      sourceMode: cli.mockChat ? 'mock' : 'auto',
-      tts: {
-        enabled: true,
-        engineMode: 'auto',
-        voice: process.env.TTS_VOICE ?? 'es-CO-GonzaloNeural',
-        rate: process.env.TTS_RATE ?? '+0%',
-        pitch: process.env.TTS_PITCH ?? '+0Hz',
-        volume: Number(process.env.TTS_VOLUME ?? 1),
-        speakAuthor: true,
-        superchatTemplate: '{author} donó {amount}: {text}',
-        memberTemplate: 'Nuevo miembro {author}: {text}',
-        maxQueueSize: 40,
-      },
-      obs: {
-        enabled: true,
-        url: process.env.OBS_WS_URL ?? 'ws://127.0.0.1:4455',
-        password: process.env.OBS_WS_PASSWORD ?? '',
-        playerInputName: process.env.OBS_PLAYER_INPUT_NAME ?? 'YT Chat TTS Player',
-        signalInputName: process.env.OBS_SIGNAL_INPUT_NAME ?? 'YT Chat TTS Signal',
-        streamAudioEnabled: false,
-      },
+      ...envDefaults.config,
+      target: cli.target ?? envDefaults.config.target ?? '',
+      sourceMode: cli.mockChat ? 'mock' : (envDefaults.config.sourceMode ?? 'auto'),
     },
   });
 
   if (cli.target && !cli.mockChat) {
-    configStore.updateConfig({ target: cli.target });
+    if (hasExplicitTargetFlag || !configStore.getConfig().target) {
+      configStore.updateConfig({ target: cli.target });
+    }
   }
   if (cli.mockChat) {
     configStore.updateConfig({ sourceMode: 'mock' });
@@ -106,8 +108,17 @@ async function main(): Promise<void> {
   });
 
   const server = await buildServer({ runtime });
-  await runtime.start();
-  await server.listen({ port: cli.port, host: cli.host });
+  try {
+    await server.listen({ port: cli.port, host: cli.host });
+  } catch (err) {
+    await server.close().catch(() => undefined);
+    await runtime.stop().catch(() => undefined);
+    throw err;
+  }
+
+  const runtimeStartPromise = runtime.start().catch((err) => {
+    console.error('Failed to start runtime controller:', err);
+  });
 
   console.log(`yt-chat-tts escuchando en http://${cli.host}:${cli.port}`);
   console.log(`  Dock OBS:   http://${cli.host}:${cli.port}/dock`);
@@ -119,8 +130,9 @@ async function main(): Promise<void> {
       return;
     }
     shuttingDown = true;
-    await server.close().catch(() => undefined);
+    await closeServerWithTimeout(server, 3_000);
     await runtime.stop().catch(() => undefined);
+    await runtimeStartPromise;
     process.exit(0);
   };
 
@@ -128,4 +140,9 @@ async function main(): Promise<void> {
   process.once('SIGTERM', () => void shutdown());
 }
 
-void main();
+if (isMainModule()) {
+  void main().catch((err) => {
+    console.error('Fatal error during startup:', err instanceof Error ? err.message : err);
+    process.exitCode = 1;
+  });
+}
