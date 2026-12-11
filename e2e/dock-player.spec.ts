@@ -659,4 +659,158 @@ test.describe('YT Chat TTS Dock & Player E2E', () => {
     await httpDock.close();
     await context.close();
   });
+
+  test('disables #btn-save-settings during slow PATCH /api/config, prevents overlapping submits, and preserves mid-save edits and 1-click mutes', async ({
+    browser,
+  }) => {
+    const context = await browser.newContext();
+    const consoleErrors: string[] = [];
+    const failedResponses: string[] = [];
+
+    const dockPage = await context.newPage();
+    let expectingSimulated500 = false;
+    dockPage.on('pageerror', (err) => consoleErrors.push(`dock pageerror: ${err.message}`));
+    dockPage.on('console', (msg) => {
+      if (msg.type() === 'error') {
+        if (expectingSimulated500 && msg.text().includes('500')) {
+          return;
+        }
+        consoleErrors.push(`dock console: ${msg.text()}`);
+      }
+    });
+    dockPage.on('response', (res) => {
+      if (res.status() >= 400 && !(expectingSimulated500 && res.status() === 500)) {
+        failedResponses.push(`${res.status()} ${res.url()}`);
+      }
+    });
+
+    await dockPage.goto('/dock');
+    await expect(dockPage.locator('#pill-source')).toContainText('mock: connected');
+    await dockPage.locator('#heading-settings').click();
+    await expect(dockPage.locator('#blocked-words-input')).toBeVisible();
+
+    // Ensure a real mock message exists so we can click 1-click mute during the slow save
+    const firstMuteBtn = dockPage.locator('#feed-list .btn-mute-user:not([disabled])').first();
+    await expect(firstMuteBtn).toBeVisible({ timeout: 8_000 });
+    const midSaveMutedAuthor = (await firstMuteBtn.getAttribute('data-author-name')) ?? '';
+    expect(midSaveMutedAuthor.length).toBeGreaterThan(0);
+
+    let patchCount = 0;
+    const patchPayloads: Array<Record<string, any>> = [];
+    let releaseSlowPatch: (() => void) | null = null;
+    let slowPatchStartedResolve: (() => void) | null = null;
+    const slowPatchStarted = new Promise<void>((resolve) => {
+      slowPatchStartedResolve = resolve;
+    });
+    let failNextPatch = false;
+
+    await dockPage.route('**/api/config', async (route) => {
+      if (route.request().method() !== 'PATCH') {
+        await route.continue();
+        return;
+      }
+      patchCount += 1;
+      patchPayloads.push(route.request().postDataJSON() as Record<string, any>);
+      if (failNextPatch) {
+        failNextPatch = false;
+        await route.fulfill({
+          status: 500,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: 'Error simulado al guardar' }),
+        });
+        return;
+      }
+      if (patchCount === 1) {
+        const holdPromise = new Promise<void>((resolve) => {
+          releaseSlowPatch = resolve;
+        });
+        slowPatchStartedResolve?.();
+        await holdPromise;
+        // Forward PATCH #1 to the real server AFTER WS mute_user already landed (tests both slow response & HTTP/WS reordering)
+        await route.continue();
+        return;
+      }
+      await route.continue();
+    });
+
+    // 1) Edit a field before submit and start a slow save
+    await dockPage.locator('#blocked-words-input').fill('antes_save');
+    await dockPage.locator('#btn-save-settings').click();
+    await slowPatchStarted;
+
+    // Button must be disabled while PATCH is in flight, and programmatic requestSubmit must not overlap
+    await expect(dockPage.locator('#btn-save-settings')).toBeDisabled();
+    await dockPage.evaluate(() => {
+      const form = (globalThis as any).document.getElementById('settings-form');
+      form?.dispatchEvent(
+        new (globalThis as any).Event('submit', { bubbles: true, cancelable: true }),
+      );
+    });
+    expect(patchCount).toBe(1);
+    expect(patchPayloads[0]?.filters?.blockedUsers).toBeUndefined();
+
+    // 2) Perform mid-save edits + mid-save 1-click mute while PATCH #1 is still in flight
+    await dockPage.locator('#blocked-words-input').fill('antes_save, editado_mid_save');
+    await dockPage.locator('#chk-ignore-owner').check();
+    await dockPage.locator('#obs-password-input').fill('clave-mid-save');
+    await dockPage
+      .locator(
+        `#feed-list .btn-mute-user[data-author-name="${midSaveMutedAuthor.replace(/"/g, '\\"')}"]`,
+      )
+      .first()
+      .click();
+    await expect
+      .poll(async () => {
+        const st = await (await dockPage.request.get('/api/state')).json();
+        return st.config.filters.blockedUsers.includes(midSaveMutedAuthor);
+      })
+      .toBe(true);
+
+    // 3) Release PATCH #1 response and confirm button re-enables WITHOUT clobbering mid-save edits or 1-click mute
+    releaseSlowPatch!();
+    await expect(dockPage.locator('#btn-save-settings')).toBeEnabled({ timeout: 5_000 });
+    await expect(dockPage.locator('#toast-message')).toContainText('Configuración guardada');
+
+    await expect(dockPage.locator('#blocked-words-input')).toHaveValue(
+      'antes_save, editado_mid_save',
+    );
+    await expect(dockPage.locator('#chk-ignore-owner')).toBeChecked();
+    await expect(dockPage.locator('#obs-password-input')).toHaveValue('clave-mid-save');
+    await expect(dockPage.locator('#blocked-users-input')).toHaveValue(
+      new RegExp(midSaveMutedAuthor.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')),
+    );
+
+    // 4) Next save persists ALL mid-save edits AND preserves the mid-save 1-click mute
+    await dockPage.locator('#btn-save-settings').click();
+    await expect(dockPage.locator('#btn-save-settings')).toBeEnabled({ timeout: 5_000 });
+    await expect(dockPage.locator('#obs-password-input')).toHaveValue('');
+
+    const persisted = await (await dockPage.request.get('/api/state')).json();
+    expect(persisted.config.filters.blockedWords).toEqual(['antes_save', 'editado_mid_save']);
+    expect(persisted.config.filters.ignoreOwner).toBe(true);
+    expect(persisted.config.filters.blockedUsers).toContain(midSaveMutedAuthor);
+    expect(persisted.hasObsPassword).toBe(true);
+
+    // 5) Failed PATCH re-enables #btn-save-settings in finally and keeps unsaved dirty input intact
+    failNextPatch = true;
+    expectingSimulated500 = true;
+    await dockPage.locator('#blocked-words-input').fill('sin_perder_tras_error');
+    await dockPage.locator('#btn-save-settings').click();
+    await expect(dockPage.locator('#toast-message')).toContainText('Error simulado al guardar');
+    expectingSimulated500 = false;
+    await expect(dockPage.locator('#btn-save-settings')).toBeEnabled();
+    await expect(dockPage.locator('#blocked-words-input')).toHaveValue('sin_perder_tras_error');
+
+    // Clean up test state (clear password and restore ignoreOwner=false)
+    await dockPage.locator('#chk-ignore-owner').uncheck();
+    await dockPage.locator('#chk-obs-clear-password').check();
+    await dockPage.locator('#btn-save-settings').click();
+    await expect(dockPage.locator('#chk-obs-clear-password')).toBeDisabled({ timeout: 5_000 });
+    await expect(dockPage.locator('#btn-save-settings')).toBeEnabled();
+
+    expect(consoleErrors).toEqual([]);
+    expect(failedResponses).toEqual([]);
+
+    await context.close();
+  });
 });

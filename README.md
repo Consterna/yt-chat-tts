@@ -7,7 +7,7 @@ Lector de chat en vivo de YouTube de **solo lectura** y bajo consumo de RAM en N
 - **Solo lectura (0 riesgo OAuth / 0 spam al chat):** Nunca publica mensajes ni requiere iniciar sesión con tu cuenta de YouTube.
 - **Fuente híbrida de YouTube:**
   - **Primario (`InnerTube`):** Lectura continua vía `youtubei.js` con consumo **0 de cuota** de API, selección automática de `LIVE_CHAT` (todos los mensajes), filtrado de backlog inicial, detección de VOD/replays y soporte en tiempo real para borrado/baneo de moderadores (`MarkChatItemAsDeletedAction`, `RemoveChatItemAction`, `MarkChatItemsByAuthorAsDeletedAction`, `RemoveChatItemByAuthorAction`).
-  - **Respaldo oficial (`gRPC`):** Conmutación automática o manual a YouTube Data API v3 `liveChatMessages.streamList` sobre HTTP/2 + gRPC (`proto/stream_list.proto`, 5 unidades de cuota por conexión, reanudación por `next_page_token`, moderación y recuperación silenciosa a InnerTube cuando vuelve a estar disponible).
+  - **Respaldo oficial (`gRPC`):** Conmutación automática o manual a YouTube Data API v3 `liveChatMessages.streamList` sobre HTTP/2 + gRPC (`proto/stream_list.proto`, `5` unidades de cuota por apertura de `StreamList`; como YouTube cierra el stream con EOF cada ~10 s, el respaldo sostenido consume **~1,800 unidades de cuota/hora**, es decir ~5.5 h sobre la cuota gratuita diaria por defecto de 10,000 unidades), reanudación por `next_page_token`, moderación y recuperación silenciosa a InnerTube cuando vuelve a estar disponible.
   - **Formatos aceptados:** Video ID (11 caracteres), URLs `watch?v=...`, `youtu.be/...`, `/live/...`, `/shorts/...`, `/embed/...`, `studio.youtube.com/video/...`, `@handle`, `/channel/UC...`, `UC...` y `liveChatId` (directo a gRPC con `YOUTUBE_API_KEY`).
   - **Simulador (`--mock-chat`):** Emisor determinista local en memoria (`:memory:`) para pruebas rápidas de filtros, voz y UI sin tocar tu base SQLite real.
 - **Síntesis de voz resistente a fallos:**
@@ -29,7 +29,7 @@ Lector de chat en vivo de YouTube de **solo lectura** y bajo consumo de RAM en N
 ## Requisitos
 
 - Node.js `>= 24` (usa `node:sqlite` nativo con WAL y `process.loadEnvFile` sin binarios nativos C++).
-- Opcional: OBS Studio 28+ con `obs-websocket` v5 habilitado (puerto `4455`).
+- Opcional: **OBS Studio 30.1+** con `obs-websocket` v5.4.0+ habilitado (puerto `4455`; requerido para el evento `InputSettingsChanged` de los atajos Lua).
 - Opcional: `YOUTUBE_API_KEY` para habilitar el respaldo gRPC oficial.
 
 ## Instalación y ejecución rápida
@@ -83,6 +83,8 @@ También acepta URLs de YouTube Studio, `@TuCanal`, `/channel/UC...`, o configur
 2. **Fuente de Navegador (Audio privado/directo):** Añade una **Fuente de navegador** llamada exactamente `YT Chat TTS Player` (o ajusta `OBS_PLAYER_INPUT_NAME` / el campo en `/dock`):
    - URL: `http://127.0.0.1:3200/player` (o `http://127.0.0.1:3200/player?overlay=1` si quieres mostrar solo los mensajes activos como subtítulo transparente).
    - Marca **Controlar audio vía OBS**.
+   - Colócala en una **escena anidada compartida** (o reutilízala en todas tus escenas con **Añadir existente**) para evitar instancias duplicadas o cortes al cambiar de escena.
+   - Mantén **desmarcadas** las opciones **"Apagar fuente cuando no sea visible"** (_Shutdown source when not visible_) y **"Actualizar navegador cuando la escena se active"** (_Refresh browser when scene becomes active_) para que el audio no se interrumpa ni se reconecte al alternar escenas.
    - En **Propiedades de audio avanzadas**, deja la monitorización inicial en **Monitorización solamente (silenciar salida)**.
 3. **Atajos globales en OBS:**
    - Menú `Herramientas -> Scripts -> +` y selecciona `obs-scripts/yt-chat-tts-hotkeys.lua`.

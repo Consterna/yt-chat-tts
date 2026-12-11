@@ -560,7 +560,18 @@ export async function buildServer(options: ServerOptions): Promise<FastifyInstan
           const json = JSON.parse(text) as unknown;
           const parsed = WsClientMessageSchema.safeParse(json);
           if (parsed.success) {
-            void runtime.handleClientMessage(parsed.data);
+            void runtime.handleClientMessage(parsed.data).catch((err) => {
+              const detail = err instanceof Error ? err.message : String(err);
+              console.error(`[ws] Error al procesar "${parsed.data.type}":`, detail);
+              const errToast: WsServerMessage = {
+                type: 'toast',
+                payload: {
+                  level: 'error',
+                  message: `Error al procesar comando (${parsed.data.type}): ${detail}`,
+                },
+              };
+              safeSend(ws, JSON.stringify(errToast));
+            });
           }
         } catch {
           // Ignore malformed client frames

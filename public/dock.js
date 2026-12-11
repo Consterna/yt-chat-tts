@@ -31,6 +31,7 @@ const els = {
   statCache: $('stat-cache'),
   statFallbacks: $('stat-fallbacks'),
   settingsForm: $('settings-form'),
+  btnSaveSettings: $('btn-save-settings'),
   voiceSelect: $('voice-select'),
   engineModeSelect: $('engine-mode-select'),
   rateInput: $('rate-input'),
@@ -91,6 +92,7 @@ const SETTINGS_FORM_FIELD_IDS = [
 ];
 
 const dirtyFields = new Set();
+const fieldEditGen = new Map();
 
 let ws = null;
 let reconnectTimer = null;
@@ -105,6 +107,7 @@ let currentServerSourceMode = 'auto';
 let currentSpeech = null;
 let hasConnectedWsOnce = false;
 let sourceSubmitting = false;
+let settingsSubmitting = false;
 
 const FEED_STATUS_LABELS = {
   queued: 'En cola',
@@ -141,11 +144,36 @@ function formatFeedStatus(entry) {
   return `${base} (${reasonLabel})`;
 }
 
+function getFieldEditGen(id) {
+  return fieldEditGen.get(id) ?? 0;
+}
+
+function markFieldDirty(id) {
+  dirtyFields.add(id);
+  fieldEditGen.set(id, getFieldEditGen(id) + 1);
+}
+
+function snapshotFieldGens(ids) {
+  const snap = new Map();
+  for (const id of ids) {
+    snap.set(id, getFieldEditGen(id));
+  }
+  return snap;
+}
+
+function clearUnchangedDirtyFields(ids, submittedGens) {
+  for (const id of ids) {
+    if (getFieldEditGen(id) === (submittedGens.get(id) ?? 0)) {
+      dirtyFields.delete(id);
+    }
+  }
+}
+
 function trackDirtyFields(ids) {
   for (const id of ids) {
     const el = $(id);
     if (!el) continue;
-    const mark = () => dirtyFields.add(id);
+    const mark = () => markFieldDirty(id);
     el.addEventListener('input', mark);
     el.addEventListener('change', mark);
   }
@@ -800,13 +828,12 @@ els.sourceForm?.addEventListener('submit', async (event) => {
   if (els.btnConnect) {
     els.btnConnect.disabled = true;
   }
+  const submittedGens = snapshotFieldGens(SOURCE_FORM_FIELD_IDS);
   try {
     if (target === currentServerTarget && sourceMode === currentServerSourceMode) {
       const ok = await sendControl('reconnect_source');
       if (ok) {
-        for (const id of SOURCE_FORM_FIELD_IDS) {
-          dirtyFields.delete(id);
-        }
+        clearUnchangedDirtyFields(SOURCE_FORM_FIELD_IDS, submittedGens);
         showToast('info', 'Reconectando al chat en vivo...');
       }
       return;
@@ -814,9 +841,7 @@ els.sourceForm?.addEventListener('submit', async (event) => {
 
     const updated = await patchConfig({ target, sourceMode });
     if (updated) {
-      for (const id of SOURCE_FORM_FIELD_IDS) {
-        dirtyFields.delete(id);
-      }
+      clearUnchangedDirtyFields(SOURCE_FORM_FIELD_IDS, submittedGens);
       applyConfigToForm(updated, Boolean(updated.hasObsPassword));
     }
   } finally {
@@ -858,13 +883,17 @@ els.testSpeechForm?.addEventListener('submit', async (event) => {
 
 els.settingsForm?.addEventListener('submit', async (event) => {
   event.preventDefault();
+  if (settingsSubmitting) {
+    return;
+  }
   const splitCommaList = (raw) =>
     (raw ?? '')
       .split(',')
       .map((u) => u.trim())
       .filter(Boolean);
 
-  const blockedUsers = splitCommaList(els.blockedUsersInput?.value);
+  const includeBlockedUsers = dirtyFields.has('blocked-users-input');
+  const blockedUsers = includeBlockedUsers ? splitCommaList(els.blockedUsersInput?.value) : null;
   const blockedWords = splitCommaList(els.blockedWordsInput?.value);
 
   const obsPatch = {
@@ -891,42 +920,53 @@ els.settingsForm?.addEventListener('submit', async (event) => {
 
   const volumeRatio = Math.min(1, Math.max(0, parseNumberInput(els.volumeInput, 100) / 100));
 
-  const updated = await patchConfig({
-    tts: {
-      enabled: Boolean(els.chkTtsEnabled?.checked),
-      engineMode: els.engineModeSelect?.value ?? 'auto',
-      voice: els.voiceSelect?.value || currentVoice,
-      rate: els.rateInput?.value.trim() || '+0%',
-      pitch: els.pitchInput?.value.trim() || '+0Hz',
-      volume: volumeRatio,
-      speakAuthor: Boolean(els.chkSpeakAuthor?.checked),
-      maxQueueSize: parseNumberInput(els.maxQueueInput, 40),
-    },
-    filters: {
-      cooldownMs: parseNumberInput(els.cooldownInput, 4000),
-      maxLength: parseNumberInput(els.maxlenInput, 180),
-      maxEmojiCount: parseNumberInput(els.maxEmojisInput, 6),
-      blockedUsers,
-      blockedWords,
-      stripUrls: Boolean(els.chkStripUrls?.checked),
-      ignoreBotCommands: Boolean(els.chkIgnoreCommands?.checked),
-      ignoreOwner: Boolean(els.chkIgnoreOwner?.checked),
-      readMembersOnly: Boolean(els.chkMembersOnly?.checked),
-    },
-    obs: obsPatch,
-  });
+  settingsSubmitting = true;
+  if (els.btnSaveSettings) {
+    els.btnSaveSettings.disabled = true;
+  }
+  const submittedGens = snapshotFieldGens(SETTINGS_FORM_FIELD_IDS);
 
-  if (updated) {
-    for (const id of SETTINGS_FORM_FIELD_IDS) {
-      dirtyFields.delete(id);
+  try {
+    const updated = await patchConfig({
+      tts: {
+        enabled: Boolean(els.chkTtsEnabled?.checked),
+        engineMode: els.engineModeSelect?.value ?? 'auto',
+        voice: els.voiceSelect?.value || currentVoice,
+        rate: els.rateInput?.value.trim() || '+0%',
+        pitch: els.pitchInput?.value.trim() || '+0Hz',
+        volume: volumeRatio,
+        speakAuthor: Boolean(els.chkSpeakAuthor?.checked),
+        maxQueueSize: parseNumberInput(els.maxQueueInput, 40),
+      },
+      filters: {
+        cooldownMs: parseNumberInput(els.cooldownInput, 4000),
+        maxLength: parseNumberInput(els.maxlenInput, 180),
+        maxEmojiCount: parseNumberInput(els.maxEmojisInput, 6),
+        ...(blockedUsers !== null ? { blockedUsers } : {}),
+        blockedWords,
+        stripUrls: Boolean(els.chkStripUrls?.checked),
+        ignoreBotCommands: Boolean(els.chkIgnoreCommands?.checked),
+        ignoreOwner: Boolean(els.chkIgnoreOwner?.checked),
+        readMembersOnly: Boolean(els.chkMembersOnly?.checked),
+      },
+      obs: obsPatch,
+    });
+
+    if (updated) {
+      clearUnchangedDirtyFields(SETTINGS_FORM_FIELD_IDS, submittedGens);
+      if (els.obsPasswordInput && !dirtyFields.has('obs-password-input')) {
+        els.obsPasswordInput.value = '';
+      }
+      if (els.chkObsClearPassword && !dirtyFields.has('chk-obs-clear-password')) {
+        els.chkObsClearPassword.checked = false;
+      }
+      applyConfigToForm(updated, Boolean(updated.hasObsPassword));
     }
-    if (els.obsPasswordInput) {
-      els.obsPasswordInput.value = '';
+  } finally {
+    settingsSubmitting = false;
+    if (els.btnSaveSettings) {
+      els.btnSaveSettings.disabled = false;
     }
-    if (els.chkObsClearPassword) {
-      els.chkObsClearPassword.checked = false;
-    }
-    applyConfigToForm(updated, Boolean(updated.hasObsPassword));
   }
 });
 

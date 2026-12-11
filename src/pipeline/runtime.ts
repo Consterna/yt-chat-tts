@@ -224,16 +224,18 @@ export class RuntimeController {
 
     if (plan.obsChanged) {
       const obsEpoch = plan.obsEpoch;
-      if (!this.stopped && obsEpoch === this.obsDesiredEpoch) {
-        await this.obsBridge.stop().catch(() => undefined);
-      }
       sideEffects.push(
-        this.runWithObsMutex(async () => {
-          if (this.stopped || obsEpoch !== this.obsDesiredEpoch) {
-            return;
+        (async () => {
+          if (!this.stopped && obsEpoch === this.obsDesiredEpoch) {
+            await this.obsBridge.stop().catch(() => undefined);
           }
-          await this.startObsBridge(this.config.obs);
-        }),
+          await this.runWithObsMutex(async () => {
+            if (this.stopped || obsEpoch !== this.obsDesiredEpoch) {
+              return;
+            }
+            await this.startObsBridge(this.config.obs);
+          });
+        })(),
       );
     } else if (plan.streamAudioChanged) {
       const nextStreamAudio = plan.nextStreamAudio;
@@ -249,21 +251,24 @@ export class RuntimeController {
 
     if (plan.sourceChanged) {
       const sourceEpoch = plan.sourceEpoch;
-      if (!this.stopped && sourceEpoch === this.sourceDesiredEpoch) {
-        await this.chatSource.stop().catch(() => undefined);
-      }
       sideEffects.push(
-        this.runWithSourceMutex(async () => {
-          if (this.stopped || sourceEpoch !== this.sourceDesiredEpoch) {
-            return;
+        (async () => {
+          if (!this.stopped && sourceEpoch === this.sourceDesiredEpoch) {
+            await this.chatSource.stop().catch(() => undefined);
           }
-          await this.startChatSource(this.config.target, this.config.sourceMode);
-        }),
+          await this.runWithSourceMutex(async () => {
+            if (this.stopped || sourceEpoch !== this.sourceDesiredEpoch) {
+              return;
+            }
+            await this.startChatSource(this.config.target, this.config.sourceMode);
+          });
+        })(),
       );
     }
 
     if (sideEffects.length > 0) {
       await Promise.allSettled(sideEffects);
+      return this.runWithConfigMutex(async () => redactAppConfig(this.config));
     }
 
     return plan.publicConfig;
@@ -338,7 +343,7 @@ export class RuntimeController {
         this.skipCurrent();
       }
     } else if (next.tts.enabled && !this.isPaused && !this.currentSpeech) {
-      void this.advancePlayback();
+      this.triggerAdvancePlayback();
     }
 
     this.broadcast({ type: 'snapshot', payload: this.getSnapshot() });
@@ -727,7 +732,9 @@ export class RuntimeController {
   ): Promise<void> {
     await this.chatSource.start(target, sourceMode, {
       onEvent: (event) => {
-        void this.onIncomingEvent(event);
+        void this.onIncomingEvent(event).catch((err) => {
+          this.handleBackgroundError('evento de chat', err);
+        });
       },
       onModeration: (moderation) => {
         this.handleModeration(moderation);
@@ -760,12 +767,16 @@ export class RuntimeController {
             this.config = this.configStore.updateConfig({
               obs: { streamAudioEnabled: streamAudio },
             });
+          }).catch((err) => {
+            this.handleBackgroundError('sincronización OBS', err);
           });
         }
         this.broadcast({ type: 'obs_status', payload: { connected, streamAudio } });
       },
       onHotkeyAction: (action) => {
-        void this.handleObsHotkey(action);
+        void this.handleObsHotkey(action).catch((err) => {
+          this.handleBackgroundError(`atajo OBS (${action})`, err);
+        });
       },
       onLog: (level, message) => {
         this.broadcast({ type: 'toast', payload: { level, message } });
@@ -859,7 +870,9 @@ export class RuntimeController {
     const decision = this.filterPipeline.evaluate(event, this.config.filters);
 
     if (decision.allowed || decision.reason === 'bot_command') {
-      void this.actionBus.dispatch(event);
+      void this.actionBus.dispatch(event).catch((err) => {
+        this.handleBackgroundError('ActionBus', err);
+      });
     }
 
     if (!decision.allowed) {
@@ -930,7 +943,7 @@ export class RuntimeController {
       payload: { queue: this.queue.toArray(), isPaused: this.isPaused },
     });
     if (!paused) {
-      void this.advancePlayback();
+      this.triggerAdvancePlayback();
     }
   }
 
@@ -955,7 +968,7 @@ export class RuntimeController {
         reason: recordReason,
       });
       this.broadcast({ type: 'stop_audio', payload: { itemId: skippedSpeech.item.id } });
-      void this.advancePlayback();
+      this.triggerAdvancePlayback();
       return;
     }
 
@@ -977,7 +990,7 @@ export class RuntimeController {
         type: 'queue_update',
         payload: { queue: this.queue.toArray(), isPaused: this.isPaused },
       });
-      void this.advancePlayback();
+      this.triggerAdvancePlayback();
     }
   }
 
@@ -1048,7 +1061,13 @@ export class RuntimeController {
       this.recordAndBroadcastMessage({ event: completed.item.event, status: 'spoken' });
     }
 
-    void this.advancePlayback();
+    this.triggerAdvancePlayback();
+  }
+
+  private triggerAdvancePlayback(): void {
+    void this.advancePlayback().catch((err) => {
+      this.handleBackgroundError('reproducción TTS', err);
+    });
   }
 
   private async advancePlayback(): Promise<void> {
@@ -1073,12 +1092,12 @@ export class RuntimeController {
     this.synthesizingAbort = abortController;
     this.synthesizingItem = next;
 
-    this.broadcast({
-      type: 'queue_update',
-      payload: { queue: this.queue.toArray(), isPaused: this.isPaused },
-    });
-
     try {
+      this.broadcast({
+        type: 'queue_update',
+        payload: { queue: this.queue.toArray(), isPaused: this.isPaused },
+      });
+
       const synth = await this.ttsManager.synthesize(next.spokenText, this.config.tts, {
         signal: abortController.signal,
       });
@@ -1143,7 +1162,7 @@ export class RuntimeController {
         this.config.tts.enabled &&
         this.queue.size > 0
       ) {
-        void this.advancePlayback();
+        this.triggerAdvancePlayback();
       }
     }
   }
@@ -1178,6 +1197,21 @@ export class RuntimeController {
     }
     this.broadcast({ type: 'chat_message', payload: existing ?? entry });
     this.broadcast({ type: 'stats_update', payload: { ...this.stats } });
+  }
+
+  private handleBackgroundError(context: string, err: unknown): void {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error(`[runtime] Error en ${context}:`, message);
+    if (!this.stopped) {
+      try {
+        this.broadcast({
+          type: 'toast',
+          payload: { level: 'error', message: `Error en ${context}: ${message}` },
+        });
+      } catch {
+        // Ignore listener errors while surfacing background failures
+      }
+    }
   }
 
   private broadcast(msg: WsServerMessage): void {

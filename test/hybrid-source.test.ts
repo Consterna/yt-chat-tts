@@ -2315,4 +2315,434 @@ describe('HybridChatSource', () => {
     vi.useRealTimers();
     await hybrid.stop();
   });
+
+  it('retries @handle and /channel/ targets when resolving to a replay or ended broadcast without gRPC fallback, while keeping FatalSourceError for fixed videoId targets', async () => {
+    // 1) Direct InnerTubeSource checks: @handle and /channel/ throw retryable Error (not FatalSourceError), while fixed videoId keeps FatalSourceError
+    const makeSourceForMeta = (infoObj: Record<string, unknown>) =>
+      new InnerTubeSource({
+        youtubeiLoader: async () =>
+          ({
+            Innertube: {
+              create: async () => ({
+                resolveURL: async () => ({ payload: { videoId: 'ENDED_VOD_11' } }),
+                getInfo: async () => infoObj,
+              }),
+            },
+            YTNodes: {},
+          }) as any,
+      });
+
+    const cases: Array<{ label: string; infoObj: Record<string, unknown> }> = [
+      {
+        label: 'non-live ended broadcast',
+        infoObj: {
+          basic_info: { is_live: false, is_upcoming: false },
+          getLiveChat: () => new EventEmitter(),
+        },
+      },
+      {
+        label: 'info.livechat.is_replay',
+        infoObj: {
+          basic_info: { is_live: true },
+          livechat: { is_replay: true },
+          getLiveChat: () =>
+            Object.assign(new EventEmitter(), { is_replay: false, start() {}, stop() {} }),
+        },
+      },
+      {
+        label: 'chat.is_replay',
+        infoObj: {
+          basic_info: { is_live: true },
+          livechat: { is_replay: false },
+          getLiveChat: () =>
+            Object.assign(new EventEmitter(), { is_replay: true, start() {}, stop() {} }),
+        },
+      },
+    ];
+
+    for (const testCase of cases) {
+      for (const dynamicTarget of ['@TransientChannel', 'UC12345678901234567890']) {
+        const statuses: SourceStatus[] = [];
+        let caught: unknown = null;
+        try {
+          await makeSourceForMeta(testCase.infoObj).start(dynamicTarget, {
+            onEvent: () => {},
+            onStatus: (s) => statuses.push(s),
+          });
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught, `${dynamicTarget} / ${testCase.label}`).toBeInstanceOf(Error);
+        expect(isFatalSourceError(caught), `${dynamicTarget} / ${testCase.label}`).toBe(false);
+        expect(statuses.some((s) => s.resolvedVideoId === 'ENDED_VOD_11')).toBe(false);
+      }
+
+      let fixedCaught: unknown = null;
+      try {
+        await makeSourceForMeta(testCase.infoObj).start('dQw4w9WgXcQ', {
+          onEvent: () => {},
+          onStatus: () => {},
+        });
+      } catch (err) {
+        fixedCaught = err;
+      }
+      expect(isFatalSourceError(fixedCaught), `fixed videoId / ${testCase.label}`).toBe(true);
+    }
+
+    // 2) Full HybridChatSource integration in auto mode WITH YOUTUBE_API_KEY:
+    //    @handle transiently resolves to ended VOD (attempt 1) and replay (attempt 2), then goes live (attempt 3).
+    //    HybridChatSource must retry InnerTube with backoff, never enter fatal 'error', and never fall back to gRPC with ended videoIds!
+    vi.useFakeTimers();
+    let attempt = 0;
+    let grpcStarts = 0;
+    const liveChatEmitter = new EventEmitter();
+
+    const hybrid = new HybridChatSource({
+      apiKey: 'configured-api-key',
+      baseBackoffMs: 25,
+      maxBackoffMs: 100,
+      maxInnertubeFailures: 1,
+      innertubeFactory: () =>
+        new InnerTubeSource({
+          youtubeiLoader: async () =>
+            ({
+              Innertube: {
+                create: async () => ({
+                  resolveURL: async () => {
+                    attempt += 1;
+                    if (attempt === 1) return { payload: { videoId: 'OLD_ENDED_1' } };
+                    if (attempt === 2) return { payload: { videoId: 'OLD_REPLAY2' } };
+                    return { payload: { videoId: 'FRESH_LIVE3' } };
+                  },
+                  getInfo: async (vid: string) => {
+                    if (vid === 'OLD_ENDED_1') {
+                      return {
+                        basic_info: { is_live: false, is_upcoming: false },
+                        getLiveChat: () => new EventEmitter(),
+                      };
+                    }
+                    if (vid === 'OLD_REPLAY2') {
+                      return {
+                        basic_info: { is_live: true },
+                        livechat: { is_replay: true },
+                        getLiveChat: () => new EventEmitter(),
+                      };
+                    }
+                    return {
+                      basic_info: { is_live: true },
+                      livechat: { is_replay: false },
+                      getLiveChat: () =>
+                        Object.assign(liveChatEmitter, {
+                          is_replay: false,
+                          start: () => liveChatEmitter.emit('start'),
+                          stop: () => {},
+                        }),
+                    };
+                  },
+                }),
+              },
+              YTNodes: {},
+            }) as any,
+        }),
+      grpcFactory: () => ({
+        name: 'grpc',
+        async start() {
+          grpcStarts += 1;
+        },
+        async stop() {},
+      }),
+    });
+
+    const observedStates: string[] = [];
+    await hybrid.start('@SoonLiveChannel', 'auto', {
+      onEvent: () => {},
+      onStatus: (s) => observedStates.push(s.state),
+    });
+
+    expect(attempt).toBe(1);
+    expect(hybrid.getStatus().state).toBe('reconnecting');
+    expect(grpcStarts).toBe(0);
+
+    await vi.advanceTimersByTimeAsync(200);
+
+    expect(attempt).toBe(3);
+    expect(grpcStarts).toBe(0);
+    expect(observedStates).not.toContain('error');
+    expect(hybrid.getStatus().state).toBe('connected');
+    expect(hybrid.getStatus().resolvedVideoId).toBe('FRESH_LIVE3');
+
+    vi.useRealTimers();
+    await hybrid.stop();
+  });
+
+  it('recovers dynamic @handle targets after a previously live broadcast ends (clears stale resolvedVideoId and recovers from NoActiveLiveChatError), while keeping gRPC fallback for live outages and fatal error for fixed videoId', async () => {
+    vi.useFakeTimers();
+
+    // Case A: maxInnertubeFailures=2 — Broadcast #1 (OLD_LIVE_11) ends, reconnect hits ended/replay/offline,
+    // stale lastResolvedVideoId is cleared, 0 gRPC fallback calls are made, and Broadcast #2 (NEW_LIVE_22) connects.
+    let phaseA: 'live1' | 'ended1' | 'offline' | 'live2' = 'live1';
+    const chat1A = new EventEmitter();
+    const chat2A = new EventEmitter();
+    let grpcStartsA = 0;
+
+    const hybridA = new HybridChatSource({
+      apiKey: 'configured-api-key',
+      baseBackoffMs: 25,
+      maxBackoffMs: 50,
+      maxInnertubeFailures: 2,
+      innertubeFactory: () =>
+        new InnerTubeSource({
+          youtubeiLoader: async () =>
+            ({
+              Innertube: {
+                create: async () => ({
+                  resolveURL: async () => {
+                    if (phaseA === 'live1' || phaseA === 'ended1') {
+                      return { payload: { videoId: 'OLD_LIVE_11' } };
+                    }
+                    if (phaseA === 'offline') {
+                      return { payload: {} };
+                    }
+                    return { payload: { videoId: 'NEW_LIVE_22' } };
+                  },
+                  getInfo: async (vid: string) => {
+                    if (vid === 'OLD_LIVE_11' && phaseA === 'live1') {
+                      return {
+                        basic_info: { is_live: true },
+                        livechat: { is_replay: false },
+                        getLiveChat: () =>
+                          Object.assign(chat1A, {
+                            is_replay: false,
+                            start: () => chat1A.emit('start'),
+                            stop: () => {},
+                          }),
+                      };
+                    }
+                    if (vid === 'OLD_LIVE_11' && phaseA === 'ended1') {
+                      return {
+                        basic_info: { is_live: false, is_upcoming: false },
+                        getLiveChat: () => new EventEmitter(),
+                      };
+                    }
+                    return {
+                      basic_info: { is_live: true },
+                      livechat: { is_replay: false },
+                      getLiveChat: () =>
+                        Object.assign(chat2A, {
+                          is_replay: false,
+                          start: () => chat2A.emit('start'),
+                          stop: () => {},
+                        }),
+                    };
+                  },
+                }),
+              },
+              YTNodes: {},
+            }) as any,
+        }),
+      grpcFactory: (key) =>
+        new GrpcOfficialSource({
+          apiKey: key,
+          fetchFn: async () => {
+            grpcStartsA += 1;
+            return new Response(JSON.stringify({ items: [{ liveStreamingDetails: {} }] }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          },
+        }),
+    });
+
+    const statesA: string[] = [];
+    await hybridA.start('@PartTwoChannel', 'auto', {
+      onEvent: () => {},
+      onStatus: (s) => statesA.push(s.state),
+    });
+    expect(hybridA.getStatus().state).toBe('connected');
+    expect(hybridA.getStatus().resolvedVideoId).toBe('OLD_LIVE_11');
+
+    // Broadcast #1 ends -> InnerTube reconnects while channel still resolves to ended OLD_LIVE_11
+    phaseA = 'ended1';
+    chat1A.emit('end');
+    await vi.advanceTimersByTimeAsync(150);
+
+    expect(grpcStartsA).toBe(0);
+    expect(statesA).not.toContain('error');
+    expect(hybridA.getStatus().state).toBe('reconnecting');
+    expect(hybridA.getStatus().resolvedVideoId).toBeNull();
+
+    // Channel goes completely offline briefly, then Broadcast #2 starts
+    phaseA = 'offline';
+    await vi.advanceTimersByTimeAsync(100);
+    expect(grpcStartsA).toBe(0);
+    expect(hybridA.getStatus().state).toBe('reconnecting');
+
+    phaseA = 'live2';
+    await vi.advanceTimersByTimeAsync(100);
+    expect(grpcStartsA).toBe(0);
+    expect(statesA).not.toContain('error');
+    expect(hybridA.getStatus().state).toBe('connected');
+    expect(hybridA.getStatus().resolvedVideoId).toBe('NEW_LIVE_22');
+    await hybridA.stop();
+
+    // Case B: maxInnertubeFailures=1 — Broadcast #1 ends -> immediate gRPC fallback hits NoActiveLiveChatError.
+    // HybridChatSource must recover back to InnerTube retries instead of dying permanently in 'error'.
+    let phaseB: 'live1' | 'live2' = 'live1';
+    const chat1B = new EventEmitter();
+    const chat2B = new EventEmitter();
+    let grpcCallsB = 0;
+
+    const hybridB = new HybridChatSource({
+      apiKey: 'configured-api-key',
+      baseBackoffMs: 25,
+      maxBackoffMs: 50,
+      maxInnertubeFailures: 1,
+      innertubeFactory: () =>
+        new InnerTubeSource({
+          youtubeiLoader: async () =>
+            ({
+              Innertube: {
+                create: async () => ({
+                  resolveURL: async () => ({
+                    payload: { videoId: phaseB === 'live1' ? 'OLD_LIVE_33' : 'NEW_LIVE_44' },
+                  }),
+                  getInfo: async (vid: string) => ({
+                    basic_info: { is_live: true },
+                    livechat: { is_replay: false },
+                    getLiveChat: () =>
+                      Object.assign(vid === 'OLD_LIVE_33' ? chat1B : chat2B, {
+                        is_replay: false,
+                        start: () => (vid === 'OLD_LIVE_33' ? chat1B : chat2B).emit('start'),
+                        stop: () => {},
+                      }),
+                  }),
+                }),
+              },
+              YTNodes: {},
+            }) as any,
+        }),
+      grpcFactory: (key) =>
+        new GrpcOfficialSource({
+          apiKey: key,
+          fetchFn: async () => {
+            grpcCallsB += 1;
+            return new Response(JSON.stringify({ items: [{ liveStreamingDetails: {} }] }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          },
+        }),
+    });
+
+    const statesB: string[] = [];
+    await hybridB.start('UC12345678901234567890', 'auto', {
+      onEvent: () => {},
+      onStatus: (s) => statesB.push(s.state),
+    });
+    expect(hybridB.getStatus().resolvedVideoId).toBe('OLD_LIVE_33');
+
+    phaseB = 'live2';
+    chat1B.emit('end');
+    await vi.advanceTimersByTimeAsync(250);
+
+    expect(grpcCallsB).toBe(1);
+    expect(statesB).not.toContain('error');
+    expect(hybridB.getStatus().state).toBe('connected');
+    expect(hybridB.getStatus().activeProvider).toBe('innertube');
+    expect(hybridB.getStatus().resolvedVideoId).toBe('NEW_LIVE_44');
+    await hybridB.stop();
+
+    // Case C: @handle IS still live (LIVE_55), InnerTube hits generic HTTP 429 error -> gRPC fallback STILL runs on LIVE_55
+    let grpcTargetC = '';
+    const chatC = new EventEmitter();
+    let innertubeAttemptC = 0;
+
+    const hybridC = new HybridChatSource({
+      apiKey: 'configured-api-key',
+      baseBackoffMs: 20,
+      maxInnertubeFailures: 2,
+      innertubeFactory: () => ({
+        name: 'innertube',
+        async start(_t, cb) {
+          innertubeAttemptC += 1;
+          if (innertubeAttemptC === 1) {
+            cb.onStatus({
+              state: 'connected',
+              activeProvider: 'innertube',
+              target: '@LiveOutageChannel',
+              resolvedVideoId: 'LIVE_OUT_55',
+              message: 'Conectado',
+              reconnectAttempts: 0,
+              quotaUnitsUsed: 0,
+            });
+            chatC.once('fail', () => cb.onError?.(new Error('HTTP 429 rate limited')));
+            return;
+          }
+          throw new Error('HTTP 429 rate limited');
+        },
+        async stop() {},
+      }),
+      grpcFactory: () => ({
+        name: 'grpc',
+        async start(t, cb) {
+          grpcTargetC = t;
+          cb.onStatus({
+            state: 'connected',
+            activeProvider: 'grpc',
+            target: t,
+            resolvedVideoId: t,
+            message: 'Fallback activo',
+            reconnectAttempts: 0,
+            quotaUnitsUsed: 5,
+          });
+        },
+        async stop() {},
+      }),
+    });
+
+    await hybridC.start('@LiveOutageChannel', 'auto', {
+      onEvent: () => {},
+      onStatus: () => {},
+    });
+    chatC.emit('fail');
+    await vi.advanceTimersByTimeAsync(150);
+    expect(grpcTargetC).toBe('LIVE_OUT_55');
+    expect(hybridC.getStatus().activeProvider).toBe('grpc');
+    expect(hybridC.getStatus().state).toBe('connected');
+    await hybridC.stop();
+
+    // Case D: fixed videoId hitting NoActiveLiveChatError in gRPC STILL enters permanent 'error'
+    const hybridFixed = new HybridChatSource({
+      apiKey: 'configured-api-key',
+      baseBackoffMs: 20,
+      maxInnertubeFailures: 1,
+      innertubeCooldownMs: 100,
+      innertubeFactory: () => ({
+        name: 'innertube',
+        async start() {
+          throw new Error('Temporary 429');
+        },
+        async stop() {},
+      }),
+      grpcFactory: (key) =>
+        new GrpcOfficialSource({
+          apiKey: key,
+          fetchFn: async () =>
+            new Response(JSON.stringify({ items: [{ liveStreamingDetails: {} }] }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            }),
+        }),
+    });
+
+    await hybridFixed.start('dQw4w9WgXcQ', 'auto', {
+      onEvent: () => {},
+      onStatus: () => {},
+    });
+    await vi.advanceTimersByTimeAsync(300);
+    expect(hybridFixed.getStatus().state).toBe('error');
+
+    vi.useRealTimers();
+    await hybridFixed.stop();
+  });
 });

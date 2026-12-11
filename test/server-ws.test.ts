@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
 import net from 'node:net';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   OBS_MONITOR_AND_OUTPUT,
   OBS_MONITOR_ONLY,
@@ -881,6 +881,61 @@ describe('Server + Runtime + OBS integration', () => {
       expect(reconnectRes.statusCode).toBe(200);
       expect(reconnectRes.json()).toEqual({ ok: true });
     } finally {
+      await h.app.close();
+      await h.runtime.stop();
+    }
+  });
+
+  it('catches rejected runtime.handleClientMessage over WebSocket without unhandledRejection and sends error toast', async () => {
+    const h = await createHarness();
+    const address = await h.app.listen({ port: 0, host: '127.0.0.1' });
+    const baseUrl = address.replace(/^http/, 'ws');
+
+    const received: Array<{ type: string; payload?: any }> = [];
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    let dockWs: NativeWebSocket | null = null;
+    try {
+      dockWs = await new Promise<NativeWebSocket>((resolve, reject) => {
+        const ws = new NativeWS(`${baseUrl}/ws?role=dock`);
+        ws.onmessage = (ev) => {
+          received.push(JSON.parse(String(ev.data)) as { type: string; payload?: any });
+        };
+        ws.onopen = () => resolve(ws);
+        ws.onerror = (err) => reject(err);
+      });
+
+      await expect.poll(() => received.some((m) => m.type === 'snapshot')).toBe(true);
+
+      const updateSpy = vi.spyOn(h.configStore, 'updateConfig').mockImplementation(() => {
+        throw new Error('SQLITE_BUSY: database is locked');
+      });
+
+      dockWs.send(JSON.stringify({ type: 'mute_user', authorName: 'BrokenDbUser' }));
+
+      await expect
+        .poll(() =>
+          received.some(
+            (m) =>
+              m.type === 'toast' &&
+              m.payload?.level === 'error' &&
+              String(m.payload?.message ?? '').includes('SQLITE_BUSY'),
+          ),
+        )
+        .toBe(true);
+      await new Promise((r) => setTimeout(r, 30));
+
+      expect(unhandled).toEqual([]);
+      updateSpy.mockRestore();
+    } finally {
+      consoleErrorSpy.mockRestore();
+      process.off('unhandledRejection', onUnhandled);
+      dockWs?.close();
       await h.app.close();
       await h.runtime.stop();
     }

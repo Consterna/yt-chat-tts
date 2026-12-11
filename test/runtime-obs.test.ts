@@ -1234,4 +1234,338 @@ describe('ObsBridge epoch/seq, monitor sync, and exponential backoff', () => {
     expect(authWarnings).toHaveLength(2);
     await authBridge.stop();
   });
+
+  it('returns fresh redacted config from updateConfig() after slow OBS side effects when concurrent mutations happen mid-save', async () => {
+    const fakeSource: ChatSource = {
+      name: 'mock',
+      async start() {},
+      async stop() {},
+    };
+
+    let releaseObsConnect: (() => void) | null = null;
+    const obsClient = new MockObsClient();
+    obsClient.monitorType = OBS_MONITOR_AND_OUTPUT;
+    const origCall = obsClient.call.bind(obsClient);
+    obsClient.connect = async () => {
+      await new Promise<void>((resolve) => {
+        releaseObsConnect = resolve;
+      });
+    };
+    obsClient.call = async (type: string, data: any) => {
+      if (type === 'SetInputAudioMonitorType') {
+        throw new Error('Cannot change monitor type');
+      }
+      return origCall(type, data);
+    };
+
+    const configStore = new ConfigStore({
+      dbPath: ':memory:',
+      envDefaults: {
+        target: 'mock',
+        sourceMode: 'mock',
+        obs: { enabled: false, streamAudioEnabled: false },
+      },
+    });
+    const runtime = new RuntimeController({
+      configStore,
+      chatSource: new HybridChatSource({ mockFactory: () => fakeSource }),
+      ttsManager: new TtsManager({
+        edgeProvider: {
+          name: 'edge',
+          synthesize: async () => ({
+            buffer: Buffer.from('x'),
+            mimeType: 'audio/mpeg',
+            provider: 'edge',
+          }),
+        },
+      }),
+      obsBridge: new ObsBridge({ clientFactory: () => obsClient }),
+    });
+
+    await runtime.start();
+
+    // Trigger a slow OBS-enabled updateConfig that waits on obsClient.connect()
+    const slowPatchPromise = runtime.updateConfig({
+      obs: {
+        enabled: true,
+        url: 'ws://127.0.0.1:4455',
+        password: 'mid-save-secret-password',
+      },
+    });
+    await expect.poll(() => releaseObsConnect !== null).toBe(true);
+
+    // Mutate config while slowPatchPromise is still waiting on OBS side effects
+    await runtime.handleClientMessage({
+      type: 'mute_user',
+      authorName: 'MidSaveTroll',
+      authorId: 'UC_mid_save',
+    });
+    await runtime.updateConfig({ tts: { volume: 0.4 } });
+
+    // Let slow OBS connect finish (which also reconciles streamAudioEnabled to OBS's true Monitor & Output state)
+    releaseObsConnect!();
+    const returned = await slowPatchPromise;
+
+    expect(returned.filters.blockedUsers).toEqual(
+      expect.arrayContaining(['MidSaveTroll', 'UC_mid_save']),
+    );
+    expect(returned.tts.volume).toBe(0.4);
+    expect(returned.obs.streamAudioEnabled).toBe(true);
+    expect(returned.hasObsPassword).toBe(true);
+    expect('password' in returned.obs).toBe(false);
+
+    await runtime.stop();
+  });
+
+  it('catches background promise rejections in RuntimeController callbacks without triggering unhandledRejection', async () => {
+    let sourceCb: SourceCallbacks | null = null;
+    const fakeSource: ChatSource = {
+      name: 'mock',
+      async start(_t, cb) {
+        sourceCb = cb;
+      },
+      async stop() {},
+    };
+
+    const obsClient = new MockObsClient();
+    obsClient.monitorType = OBS_MONITOR_ONLY;
+
+    const configStore = new ConfigStore({
+      dbPath: ':memory:',
+      envDefaults: {
+        target: 'mock',
+        sourceMode: 'mock',
+        filters: { cooldownMs: 0 },
+        obs: { enabled: true, streamAudioEnabled: false },
+      },
+    });
+
+    const actionBus = new ActionBus(() => {
+      throw new Error('ActionBus logger boom');
+    });
+    actionBus.register({
+      name: 'failing-handler',
+      handle() {
+        throw new Error('Handler boom');
+      },
+    });
+
+    const runtime = new RuntimeController({
+      configStore,
+      chatSource: new HybridChatSource({ mockFactory: () => fakeSource }),
+      ttsManager: new TtsManager({
+        edgeProvider: {
+          name: 'edge',
+          synthesize: async () => ({
+            buffer: Buffer.from('x'),
+            mimeType: 'audio/mpeg',
+            provider: 'edge',
+          }),
+        },
+      }),
+      obsBridge: new ObsBridge({ clientFactory: () => obsClient }),
+      actionBus,
+    });
+
+    const toasts: Array<{ level: string; message: string }> = [];
+    let throwOnceOnChatMessage = false;
+    runtime.subscribe((msg) => {
+      if (msg.type === 'chat_message' && throwOnceOnChatMessage) {
+        throwOnceOnChatMessage = false;
+        throw new Error('Listener chat_message boom');
+      }
+      if (msg.type === 'toast') {
+        toasts.push(msg.payload);
+      }
+    });
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    try {
+      await runtime.start();
+
+      // Simulate transient SQLite failure on subsequent configStore writes
+      const updateSpy = vi.spyOn(configStore, 'updateConfig').mockImplementation(() => {
+        throw new Error('SQLITE_BUSY: database is locked');
+      });
+
+      // 1) OBS onConnectionChange background config sync rejects
+      obsClient.emit('InputAudioMonitorTypeChanged', {
+        inputName: 'YT Chat TTS Player',
+        monitorType: OBS_MONITOR_AND_OUTPUT,
+      });
+      await expect
+        .poll(() =>
+          toasts.some((t) => t.level === 'error' && t.message.includes('sincronización OBS')),
+        )
+        .toBe(true);
+
+      // Reset bridge monitorType back to Monitor Only so hotkey toggle transitions false -> true and attempts SQLite write
+      obsClient.emit('InputAudioMonitorTypeChanged', {
+        inputName: 'YT Chat TTS Player',
+        monitorType: OBS_MONITOR_ONLY,
+      });
+
+      // 2) OBS hotkey action background setStreamAudio rejects
+      obsClient.emit('InputSettingsChanged', {
+        inputName: 'YT Chat TTS Signal',
+        inputSettings: { epoch: 'e1', seq: 1, yt_tts_action: 'toggle_stream_audio' },
+      });
+      await expect
+        .poll(() =>
+          toasts.some(
+            (t) =>
+              t.level === 'error' &&
+              t.message.includes('atajo OBS (toggle_stream_audio)') &&
+              t.message.includes('SQLITE_BUSY'),
+          ),
+        )
+        .toBe(true);
+
+      // 3) Chat onEvent -> ActionBus dispatch rejects
+      sourceCb!.onEvent(makeChatEvent('err-ev-1', '!boom', 'Viewer', 'UC_err'));
+      await expect
+        .poll(() =>
+          toasts.some((t) => t.level === 'error' && t.message.includes('ActionBus logger boom')),
+        )
+        .toBe(true);
+
+      // 4) Chat onEvent -> onIncomingEvent itself rejects
+      throwOnceOnChatMessage = true;
+      sourceCb!.onEvent(makeChatEvent('err-ev-2', 'hola mundo', 'Viewer2', 'UC_err2'));
+      await expect
+        .poll(() =>
+          toasts.some(
+            (t) =>
+              t.level === 'error' &&
+              t.message.includes('evento de chat') &&
+              t.message.includes('Listener chat_message boom'),
+          ),
+        )
+        .toBe(true);
+
+      await new Promise((r) => setTimeout(r, 30));
+
+      expect(unhandled).toEqual([]);
+      updateSpy.mockRestore();
+    } finally {
+      consoleErrorSpy.mockRestore();
+      process.off('unhandledRejection', onUnhandled);
+      await runtime.stop();
+    }
+  });
+
+  it('avoids unhandledRejection when obsChanged rejects during slow sourceChanged stop, and resets advancing if queue_update broadcast throws', async () => {
+    let sourceCb: SourceCallbacks | null = null;
+    const stopGate: { release: (() => void) | null } = { release: null };
+    const fakeSource: ChatSource = {
+      name: 'mock',
+      async start(_t, cb) {
+        sourceCb = cb;
+      },
+      async stop() {
+        await new Promise<void>((resolve) => {
+          stopGate.release = resolve;
+          setTimeout(resolve, 40);
+        });
+      },
+    };
+
+    const obsBridge = new ObsBridge({ clientFactory: () => new MockObsClient() });
+    const startObsSpy = vi.spyOn(obsBridge, 'start').mockImplementation(async () => {
+      throw new Error('Unexpected OBS bridge crash');
+    });
+
+    const configStore = new ConfigStore({
+      dbPath: ':memory:',
+      envDefaults: {
+        target: 'mock-a',
+        sourceMode: 'mock',
+        filters: { cooldownMs: 0 },
+        obs: { enabled: false },
+      },
+    });
+    const runtime = new RuntimeController({
+      configStore,
+      chatSource: new HybridChatSource({ mockFactory: () => fakeSource }),
+      ttsManager: new TtsManager({
+        edgeProvider: {
+          name: 'edge',
+          synthesize: async () => ({
+            buffer: Buffer.from('ok-audio'),
+            mimeType: 'audio/mpeg',
+            provider: 'edge',
+          }),
+        },
+      }),
+      obsBridge,
+    });
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    let throwOnceOnQueueUpdate = false;
+    let playCount = 0;
+    runtime.subscribe((msg) => {
+      if (msg.type === 'queue_update' && throwOnceOnQueueUpdate) {
+        throwOnceOnQueueUpdate = false;
+        throw new Error('Subscriber queue_update boom');
+      }
+      if (msg.type === 'play_audio') {
+        playCount += 1;
+      }
+    });
+
+    try {
+      await runtime.start();
+
+      // 1) Simultaneous obsChanged + sourceChanged where obsBridge.start rejects while chatSource.stop awaits
+      const updatePromise = runtime.updateConfig({
+        target: 'mock-b',
+        obs: { enabled: true, url: 'ws://127.0.0.1:4456' },
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      stopGate.release?.();
+      const updated = await updatePromise;
+      expect(updated.target).toBe('mock-b');
+      expect(updated.obs.url).toBe('ws://127.0.0.1:4456');
+
+      // 2) Listener throws during queue_update inside advancePlayback -> advancing MUST reset so subsequent messages play
+      await runtime.handleClientMessage({ type: 'pause' });
+      sourceCb!.onEvent(makeChatEvent('adv-1', 'primer mensaje', 'Ana', 'UC_a'));
+      sourceCb!.onEvent(makeChatEvent('adv-2', 'segundo mensaje', 'Luis', 'UC_l'));
+      await expect.poll(() => runtime.getSnapshot().queue.length).toBe(2);
+
+      // First queue_update comes from setPaused(false); trigger throw on the advancePlayback queue_update right after
+      let seenResumeQueueUpdate = false;
+      const unsub = runtime.subscribe((msg) => {
+        if (msg.type === 'queue_update' && !msg.payload.isPaused && !seenResumeQueueUpdate) {
+          seenResumeQueueUpdate = true;
+          throwOnceOnQueueUpdate = true;
+        }
+      });
+      await runtime.handleClientMessage({ type: 'resume' });
+      unsub();
+
+      await expect.poll(() => playCount).toBeGreaterThanOrEqual(1);
+      expect(runtime.getSnapshot().currentSpeech?.item.event.id).toBe('adv-2');
+
+      await new Promise((r) => setTimeout(r, 30));
+      expect(unhandled).toEqual([]);
+    } finally {
+      startObsSpy.mockRestore();
+      consoleErrorSpy.mockRestore();
+      process.off('unhandledRejection', onUnhandled);
+      await runtime.stop();
+    }
+  });
 });

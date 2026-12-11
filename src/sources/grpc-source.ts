@@ -7,6 +7,7 @@ import {
   computePriority,
   extractYouTubeTarget,
   FatalSourceError,
+  NoActiveLiveChatError,
   type ChatModerationEvent,
   type ChatSource,
   type SourceCallbacks,
@@ -433,7 +434,7 @@ export class GrpcOfficialSource implements ChatSource {
                 reconnectAttempts: 0,
                 quotaUnitsUsed: this.quotaUnitsUsed,
               });
-              void this.stopInternal();
+              void this.stopInternal().catch(() => undefined);
               return;
             }
 
@@ -468,7 +469,7 @@ export class GrpcOfficialSource implements ChatSource {
             reconnectAttempts: 0,
             quotaUnitsUsed: this.quotaUnitsUsed,
           });
-          void this.stopInternal();
+          void this.stopInternal().catch(() => undefined);
         }
       });
 
@@ -678,7 +679,7 @@ export class GrpcOfficialSource implements ChatSource {
 
     const activeLiveChatId = body.items?.[0]?.liveStreamingDetails?.activeLiveChatId;
     if (!activeLiveChatId) {
-      throw new FatalSourceError(`El video ${videoId} no tiene un activeLiveChatId activo`);
+      throw new NoActiveLiveChatError(`El video ${videoId} no tiene un activeLiveChatId activo`);
     }
     return activeLiveChatId;
   }

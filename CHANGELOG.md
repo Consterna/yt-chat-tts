@@ -25,6 +25,9 @@ y este proyecto sigue [Versionado Semántico](https://semver.org/lang/es/).
 ### Fixed
 
 - Cierre rápido de servidor y WebSockets colgados (`preClose` + `closeServerWithTimeout`), retención de temporizadores con plazo activo (`test/standalone-timeouts.test.ts`), búfer de `playback_ended` al reconectar `/player` sin re-reproducir frases, popover `#toast` oculto al cerrarse y accesibilidad WCAG AA en todos los estados de `/dock`, `/player` y `/player?overlay=1`.
+- Respuesta fresca de `PATCH /api/config` tras efectos secundarios lentos en OBS/YouTube, prevención de envíos superpuestos en `#btn-save-settings` y limpieza por generación de `dirtyFields` para no sobrescribir ediciones o silenciados realizados durante un guardado lento.
+- Reintento automático con backoff en objetivos `@handle` y `/channel/UC...` cuando resuelven transitoriamente a una transmisión recién finalizada o repetición (`is_replay`/`!is_live`), manteniendo `FatalSourceError` para `videoId` fijos.
+- Captura explícita de promesas en segundo plano en callbacks WebSocket/Runtime/OBS/fuentes para evitar rechazos no controlados (`unhandledRejection`) ante errores transitorios de SQLite o E/S.
 
 ## [1.0.0] - 2026-11-15
 

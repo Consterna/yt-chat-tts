@@ -136,8 +136,18 @@ export async function main(): Promise<void> {
     process.exit(0);
   };
 
-  process.once('SIGINT', () => void shutdown());
-  process.once('SIGTERM', () => void shutdown());
+  process.once('SIGINT', () => {
+    void shutdown().catch((err) => {
+      console.error('Error during SIGINT shutdown:', err instanceof Error ? err.message : err);
+      process.exit(1);
+    });
+  });
+  process.once('SIGTERM', () => {
+    void shutdown().catch((err) => {
+      console.error('Error during SIGTERM shutdown:', err instanceof Error ? err.message : err);
+      process.exit(1);
+    });
+  });
 }
 
 if (isMainModule()) {

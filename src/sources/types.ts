@@ -48,6 +48,48 @@ export function isFatalSourceError(err: unknown): boolean {
   return false;
 }
 
+export class ChannelOfflineError extends Error {
+  readonly isChannelOffline = true;
+
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = 'ChannelOfflineError';
+  }
+}
+
+export function isChannelOfflineError(err: unknown): boolean {
+  if (err instanceof ChannelOfflineError) {
+    return true;
+  }
+  return Boolean(
+    err &&
+    typeof err === 'object' &&
+    'isChannelOffline' in err &&
+    (err as { isChannelOffline: unknown }).isChannelOffline === true,
+  );
+}
+
+export class NoActiveLiveChatError extends FatalSourceError {
+  readonly isNoActiveLiveChat = true;
+
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = 'NoActiveLiveChatError';
+  }
+}
+
+export function isNoActiveLiveChatError(err: unknown): boolean {
+  if (err instanceof NoActiveLiveChatError) {
+    return true;
+  }
+  return Boolean(
+    err &&
+    typeof err === 'object' &&
+    'isNoActiveLiveChat' in err &&
+    (err as { isNoActiveLiveChat: unknown }).isNoActiveLiveChat === true,
+  );
+}
+
 const VIDEO_ID_REGEX = /^[a-zA-Z0-9_-]{11}$/;
 const HANDLE_REGEX = /^@[a-zA-Z0-9._-]{3,50}$/;
 const CHANNEL_ID_REGEX = /^UC[a-zA-Z0-9_-]{10,}$/;

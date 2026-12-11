@@ -136,6 +136,9 @@ async function applySinkIdIfSupported() {
   if (!els.audio || typeof els.audio.setSinkId !== 'function' || !selectedSinkId) {
     return;
   }
+  if (els.audio.sinkId === selectedSinkId) {
+    return;
+  }
   try {
     await els.audio.setSinkId(selectedSinkId);
   } catch {

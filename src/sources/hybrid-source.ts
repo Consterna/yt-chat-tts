@@ -5,7 +5,9 @@ import { InnerTubeSource } from './innertube-source.js';
 import { MockChatSource } from './mock-source.js';
 import {
   extractYouTubeTarget,
+  isChannelOfflineError,
   isFatalSourceError,
+  isNoActiveLiveChatError,
   type ChatModerationEvent,
   type ChatSource,
   type SourceCallbacks,
@@ -317,7 +319,7 @@ export class HybridChatSource {
               this.clearReconnectTimer();
               this.clearInnertubeRecoveryTimer();
               this.probeSeq += 1;
-              void this.stopProbeSource();
+              void this.stopProbeSource().catch(() => undefined);
             }
           }
 
@@ -337,7 +339,12 @@ export class HybridChatSource {
           if (this.stopped || currentToken !== this.launchToken) {
             return;
           }
-          void this.handleFailure(provider, err, currentToken);
+          void this.handleFailure(provider, err, currentToken).catch((failureErr) => {
+            console.error(
+              '[chat] Error al gestionar fallo de origen:',
+              failureErr instanceof Error ? failureErr.message : failureErr,
+            );
+          });
         },
         onDuplicate: (event: ChatEvent) => {
           if (this.stopped || currentToken !== this.launchToken) {
@@ -385,6 +392,42 @@ export class HybridChatSource {
 
     const isFatal = isFatalSourceError(err);
     const parsedTarget = extractYouTubeTarget(this.currentTarget);
+    const isDynamicChannelTarget =
+      parsedTarget?.kind === 'handle' || parsedTarget?.kind === 'channel';
+
+    if (failedProvider === 'innertube' && isDynamicChannelTarget && isChannelOfflineError(err)) {
+      this.lastResolvedVideoId = null;
+      this.status = { ...this.status, resolvedVideoId: null };
+    }
+
+    const isStaleDynamicGrpcFallback =
+      failedProvider === 'grpc' &&
+      this.currentMode === 'auto' &&
+      isDynamicChannelTarget &&
+      isNoActiveLiveChatError(err);
+
+    if (isStaleDynamicGrpcFallback) {
+      this.lastResolvedVideoId = null;
+      this.status = { ...this.status, resolvedVideoId: null };
+      this.clearInnertubeRecoveryTimer();
+      this.probeSeq += 1;
+      void this.stopProbeSource().catch(() => undefined);
+      const delayMs = Math.min(
+        this.maxBackoffMs,
+        this.baseBackoffMs * 2 ** Math.min(Math.max(0, this.consecutiveFailures - 1), 20),
+      );
+      this.publishStatus({
+        ...this.status,
+        state: 'reconnecting',
+        activeProvider: 'innertube',
+        resolvedVideoId: null,
+        message: `La transmisión anterior finalizó; reconectando innertube en ${Math.round(delayMs / 1000)}s...`,
+        reconnectAttempts: this.consecutiveFailures,
+      });
+      this.scheduleReconnect('innertube', delayMs, false);
+      return;
+    }
+
     const isLiveChatIdAutoFallback =
       isFatal &&
       this.currentMode === 'auto' &&
@@ -395,7 +438,7 @@ export class HybridChatSource {
     if (isFatal && !isLiveChatIdAutoFallback) {
       this.clearInnertubeRecoveryTimer();
       this.probeSeq += 1;
-      void this.stopProbeSource();
+      void this.stopProbeSource().catch(() => undefined);
       this.publishStatus({
         ...this.status,
         state: 'error',
@@ -453,7 +496,12 @@ export class HybridChatSource {
     this.clearReconnectTimer();
     const timer = setTimeout(() => {
       this.reconnectTimer = null;
-      void this.launchProvider(provider, isFallback);
+      void this.launchProvider(provider, isFallback).catch((err) => {
+        console.error(
+          '[chat] Error al relanzar proveedor:',
+          err instanceof Error ? err.message : err,
+        );
+      });
     }, delayMs);
     if (typeof timer.unref === 'function') {
       timer.unref();
@@ -469,7 +517,12 @@ export class HybridChatSource {
     );
     const timer = setTimeout(() => {
       this.innertubeRecoveryTimer = null;
-      void this.probeInnertubeRecovery();
+      void this.probeInnertubeRecovery().catch((err) => {
+        console.error(
+          '[chat] Error en sonda de recuperación InnerTube:',
+          err instanceof Error ? err.message : err,
+        );
+      });
     }, delayMs);
     if (typeof timer.unref === 'function') {
       timer.unref();
@@ -643,7 +696,12 @@ export class HybridChatSource {
           if (promotedToken !== this.launchToken) {
             return;
           }
-          void this.handleFailure('innertube', err, promotedToken);
+          void this.handleFailure('innertube', err, promotedToken).catch((failureErr) => {
+            console.error(
+              '[chat] Error al gestionar fallo de origen:',
+              failureErr instanceof Error ? failureErr.message : failureErr,
+            );
+          });
         },
       });
     } catch (err) {

@@ -1,6 +1,7 @@
 import type { Helpers, Innertube, Misc, YT, YTNodes as YTNodesType } from 'youtubei.js';
 import type { ChatEvent } from '../shared/schemas.js';
 import {
+  ChannelOfflineError,
   computePriority,
   extractYouTubeTarget,
   FatalSourceError,
@@ -484,6 +485,14 @@ export class InnerTubeSource implements ChatSource {
       }
       this.innertube = yt;
 
+      const isDynamicChannelTarget = parsed.kind === 'handle' || parsed.kind === 'channel';
+      const targetDesc =
+        parsed.kind === 'handle'
+          ? parsed.handle
+          : parsed.kind === 'channel'
+            ? parsed.channelId
+            : parsed.videoId;
+
       let videoId: string;
       if (parsed.kind === 'videoId') {
         videoId = parsed.videoId;
@@ -502,20 +511,9 @@ export class InnerTubeSource implements ChatSource {
         }
         const maybeId = resolved?.payload?.videoId ?? resolved?.endpoint?.payload?.videoId;
         if (typeof maybeId !== 'string' || !maybeId) {
-          const targetDesc = parsed.kind === 'handle' ? parsed.handle : parsed.channelId;
-          throw new Error(`No se encontró transmisión en vivo para ${targetDesc}`);
+          throw new ChannelOfflineError(`No se encontró transmisión en vivo para ${targetDesc}`);
         }
         videoId = maybeId;
-
-        callbacks.onStatus({
-          state: 'connecting',
-          activeProvider: 'innertube',
-          target,
-          resolvedVideoId: videoId,
-          message: 'Conectando al chat en vivo...',
-          reconnectAttempts: 0,
-          quotaUnitsUsed: 0,
-        });
       }
 
       const info = await awaitWithAbort(
@@ -533,18 +531,24 @@ export class InnerTubeSource implements ChatSource {
         livechat?: { is_replay?: boolean } | null;
       };
       if (infoMeta.livechat?.is_replay === true) {
-        throw new FatalSourceError(
-          `El video ${videoId} es una repetición (VOD replay), no un directo en vivo`,
-        );
+        const message = isDynamicChannelTarget
+          ? `El canal ${targetDesc} aún resuelve a una repetición (${videoId}); reintentando hasta iniciar el directo...`
+          : `El video ${videoId} es una repetición (VOD replay), no un directo en vivo`;
+        throw isDynamicChannelTarget
+          ? new ChannelOfflineError(message)
+          : new FatalSourceError(message);
       }
       if (
         infoMeta.basic_info &&
         infoMeta.basic_info.is_live === false &&
         !infoMeta.basic_info.is_upcoming
       ) {
-        throw new FatalSourceError(
-          `El video ${videoId} no está en vivo actualmente (VOD o transmisión finalizada)`,
-        );
+        const message = isDynamicChannelTarget
+          ? `El canal ${targetDesc} aún no está en vivo (${videoId} finalizado); reintentando...`
+          : `El video ${videoId} no está en vivo actualmente (VOD o transmisión finalizada)`;
+        throw isDynamicChannelTarget
+          ? new ChannelOfflineError(message)
+          : new FatalSourceError(message);
       }
 
       const chat = info.getLiveChat?.();
@@ -552,9 +556,24 @@ export class InnerTubeSource implements ChatSource {
         throw new Error(`No se encontró chat en vivo para el video ${videoId}`);
       }
       if ((chat as { is_replay?: boolean }).is_replay === true) {
-        throw new FatalSourceError(
-          `El video ${videoId} es una repetición (VOD replay), no un directo en vivo`,
-        );
+        const message = isDynamicChannelTarget
+          ? `El canal ${targetDesc} aún resuelve a una repetición (${videoId}); reintentando hasta iniciar el directo...`
+          : `El video ${videoId} es una repetición (VOD replay), no un directo en vivo`;
+        throw isDynamicChannelTarget
+          ? new ChannelOfflineError(message)
+          : new FatalSourceError(message);
+      }
+
+      if (isDynamicChannelTarget) {
+        callbacks.onStatus({
+          state: 'connecting',
+          activeProvider: 'innertube',
+          target,
+          resolvedVideoId: videoId,
+          message: 'Conectando al chat en vivo...',
+          reconnectAttempts: 0,
+          quotaUnitsUsed: 0,
+        });
       }
       installSafeSmoothedQueue(chat);
       this.liveChat = chat;

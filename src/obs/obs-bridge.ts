@@ -483,7 +483,10 @@ export class ObsBridge {
     this.reconnectAttempts += 1;
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
-      void this.connectOnce();
+      void this.connectOnce().catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error('[obs] Error inesperado al reconectar:', msg);
+      });
     }, delay);
     if (typeof this.reconnectTimer.unref === 'function') {
       this.reconnectTimer.unref();
