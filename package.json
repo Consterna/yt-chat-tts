@@ -2,6 +2,7 @@
   "name": "yt-chat-tts",
   "version": "1.0.0",
   "private": true,
+  "license": "MIT",
   "description": "Lightweight read-only YouTube Live chat reader with TTS playback and OBS Studio integration",
   "type": "module",
   "engines": {

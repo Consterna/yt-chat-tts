@@ -28,6 +28,13 @@
         <a href="/player" target="_blank" rel="noopener">Abrir /player</a>
       </div>
 
+      <div id="player-duplicate-banner" class="banner-warn hidden" role="alert">
+        <span id="player-duplicate-text"
+          >Hay varios reproductores <code>/player</code> conectados simultáneamente (puede producir
+          eco). Cierra las pestañas duplicadas y deja solo uno activo.</span
+        >
+      </div>
+
       <main class="main-stack">
         <section class="card" aria-labelledby="heading-stream">
           <h2 id="heading-stream">Conexión al directo (Solo Lectura)</h2>
@@ -37,7 +44,7 @@
               <input
                 id="target-input"
                 type="text"
-                placeholder="https://youtube.com/watch?v=... o @TuCanal"
+                placeholder="https://youtube.com/watch?v=..., Studio o @TuCanal"
                 autocomplete="off"
               />
             </div>
@@ -54,9 +61,7 @@
               Guardar y Conectar
             </button>
           </form>
-          <p id="source-status-detail" class="msg-meta" style="margin: 0">
-            Esperando configuración...
-          </p>
+          <p id="source-status-detail" class="msg-meta status-detail">Esperando configuración...</p>
         </section>
 
         <section class="card" aria-labelledby="heading-controls">
@@ -70,6 +75,29 @@
             <button id="btn-stream-audio" type="button" class="btn" aria-pressed="false">
               Enviar al directo: NO
             </button>
+          </div>
+          <div
+            id="dock-now-playing"
+            class="dock-now-playing"
+            data-active="false"
+            data-priority="normal"
+            aria-live="polite"
+          >
+            <div class="msg-head">
+              <span id="dock-now-author" class="msg-author">Leyendo ahora: En espera</span>
+              <div class="msg-head-actions">
+                <span id="dock-now-meta" class="msg-meta">Sin reproducción activa</span>
+                <button
+                  id="btn-mute-current"
+                  type="button"
+                  class="btn-mute-user hidden"
+                  aria-label="Silenciar autor en reproducción"
+                >
+                  Silenciar
+                </button>
+              </div>
+            </div>
+            <p id="dock-now-text" class="msg-body">Esperando mensajes del chat...</p>
           </div>
           <form id="test-speech-form" class="field-row">
             <div class="field">
@@ -118,10 +146,7 @@
         <section class="card" aria-labelledby="heading-settings">
           <details>
             <summary id="heading-settings">Voz TTS, Anti-Spam y OBS WebSocket</summary>
-            <form
-              id="settings-form"
-              style="display: flex; flex-direction: column; gap: 10px; margin-top: 8px"
-            >
+            <form id="settings-form" class="settings-form">
               <div class="field-row">
                 <div class="field">
                   <label for="voice-select">Voz Edge TTS</label>
@@ -143,20 +168,43 @@
                   <label for="pitch-input">Tono (ej. +0Hz, -5Hz)</label>
                   <input id="pitch-input" type="text" pattern="^(\+|-)\d+Hz$" value="+0Hz" />
                 </div>
+                <div class="field">
+                  <label for="volume-input"
+                    >Volumen TTS (<span id="volume-value">100%</span>)</label
+                  >
+                  <div class="range-row">
+                    <input id="volume-input" type="range" min="0" max="100" step="1" value="100" />
+                  </div>
+                </div>
               </div>
 
               <div class="field-row">
                 <div class="field">
                   <label for="cooldown-input">Cooldown por usuario (ms)</label>
-                  <input id="cooldown-input" type="number" min="0" max="120000" step="500" />
+                  <input id="cooldown-input" type="number" min="0" max="120000" step="1" />
                 </div>
                 <div class="field">
                   <label for="maxlen-input">Longitud máxima (caracteres)</label>
                   <input id="maxlen-input" type="number" min="20" max="500" />
                 </div>
                 <div class="field">
+                  <label for="max-queue-input">Tamaño máximo de cola</label>
+                  <input id="max-queue-input" type="number" min="1" max="200" />
+                </div>
+                <div class="field">
+                  <label for="max-emojis-input">Máximo de emojis</label>
+                  <input id="max-emojis-input" type="number" min="0" max="50" />
+                </div>
+              </div>
+
+              <div class="field-row">
+                <div class="field">
                   <label for="blocked-users-input">Usuarios bloqueados (coma)</label>
                   <input id="blocked-users-input" type="text" />
+                </div>
+                <div class="field">
+                  <label for="blocked-words-input">Palabras bloqueadas (coma)</label>
+                  <input id="blocked-words-input" type="text" placeholder="spam, enlace..." />
                 </div>
               </div>
 
@@ -167,11 +215,24 @@
                 </div>
                 <div class="field">
                   <label for="obs-password-input">OBS Password (opcional)</label>
-                  <input id="obs-password-input" type="password" autocomplete="off" />
+                  <input
+                    id="obs-password-input"
+                    type="password"
+                    autocomplete="off"
+                    placeholder="Opcional"
+                  />
+                  <label class="check-label check-label-compact">
+                    <input id="chk-obs-clear-password" type="checkbox" disabled />
+                    <span>Borrar contraseña guardada</span>
+                  </label>
                 </div>
                 <div class="field">
                   <label for="obs-player-name-input">Nombre Fuente Player en OBS</label>
                   <input id="obs-player-name-input" type="text" />
+                </div>
+                <div class="field">
+                  <label for="obs-signal-name-input">Nombre Fuente Signal en OBS (Hotkeys)</label>
+                  <input id="obs-signal-name-input" type="text" />
                 </div>
               </div>
 
@@ -191,6 +252,10 @@
                 <label class="check-label">
                   <input id="chk-ignore-commands" type="checkbox" />
                   <span>Ignorar comandos (!cmd)</span>
+                </label>
+                <label class="check-label">
+                  <input id="chk-ignore-owner" type="checkbox" />
+                  <span>Ignorar mensajes del propietario</span>
                 </label>
                 <label class="check-label">
                   <input id="chk-members-only" type="checkbox" />
@@ -227,14 +292,7 @@
 
     <div id="toast" class="toast" popover="manual" role="status" aria-live="polite">
       <span id="toast-message"></span>
-      <button
-        id="toast-close"
-        type="button"
-        class="btn"
-        style="min-block-size: 30px; min-inline-size: 30px; padding: 2px 8px"
-      >
-        Cerrar
-      </button>
+      <button id="toast-close" type="button" class="btn btn-toast-close">Cerrar</button>
     </div>
   </body>
 </html>

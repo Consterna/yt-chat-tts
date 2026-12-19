@@ -11,9 +11,9 @@ export default defineConfig({
     trace: 'on-first-retry',
   },
   webServer: {
-    command: 'npx tsx src/index.ts --mock-chat --port 3200',
+    command: 'npm run build && node dist/index.js --mock-chat --port 3200',
     url: 'http://127.0.0.1:3200/api/health',
     reuseExistingServer: false,
-    timeout: 15_000,
+    timeout: 45_000,
   },
 });

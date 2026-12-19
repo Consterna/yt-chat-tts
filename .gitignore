@@ -1,6 +1,10 @@
 node_modules
 dist
+data/
+.agents/
 .env
+.env.*
+!.env.example
 *.db
 *.sqlite*
 *.tsbuildinfo

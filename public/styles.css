@@ -169,6 +169,7 @@ body {
 
 .banner-warn {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
@@ -186,7 +187,8 @@ body {
   text-decoration: underline;
 }
 
-.hidden {
+.hidden,
+[hidden] {
   display: none !important;
 }
 
@@ -455,7 +457,7 @@ details summary {
   background: var(--bg-surface);
   color: var(--text-primary);
   box-shadow: 0 8px 24px rgb(0 0 0 / 0.25);
-  display: flex;
+  display: none;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
@@ -470,6 +472,13 @@ details summary {
 }
 
 .toast:popover-open {
+  display: flex;
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.toast.toast-open {
+  display: flex;
   opacity: 1;
   transform: translateY(0);
 }
@@ -494,6 +503,7 @@ details summary {
 }
 
 /* Player view layout */
+html.player-page,
 body.player-page {
   background: transparent;
 }
@@ -526,9 +536,123 @@ body.player-page {
   background: var(--superchat-bg);
 }
 
+.now-playing-card[data-priority='member'] {
+  border-color: var(--member-border);
+  background: var(--member-bg);
+}
+
 .now-playing-text {
   font-size: 16px;
   font-weight: 600;
   margin: 0;
   user-select: text;
+}
+
+.status-detail {
+  margin: 0;
+}
+
+.settings-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.btn-toast-close {
+  min-block-size: 30px;
+  min-inline-size: 30px;
+  padding: 2px 8px;
+}
+
+.range-row {
+  display: flex;
+  align-items: center;
+  min-block-size: 36px;
+}
+
+.range-row input[type='range'] {
+  width: 100%;
+  min-width: 0;
+  accent-color: var(--accent-primary);
+}
+
+.check-label-compact {
+  min-block-size: 26px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.msg-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.btn-mute-user {
+  min-block-size: 24px;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.btn-mute-user:hover:not(:disabled) {
+  background: var(--status-danger-bg);
+  border-color: transparent;
+  color: #ffffff;
+}
+
+.btn-mute-user:disabled {
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+
+.dock-now-playing {
+  border: 1px solid var(--border-subtle);
+  border-left: 4px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.dock-now-playing[data-active='true'] {
+  border-left-color: var(--accent-primary);
+}
+
+.dock-now-playing[data-priority='superchat'] {
+  border-left-color: var(--superchat-border);
+  background: var(--superchat-bg);
+}
+
+.dock-now-playing[data-priority='member'] {
+  border-left-color: var(--member-border);
+  background: var(--member-bg);
+}
+
+body.player-overlay .top-bar {
+  position: absolute;
+  inline-size: 0;
+  block-size: 0;
+  overflow: hidden;
+  padding: 0;
+  margin: 0;
+  border: 0;
+}
+
+body.player-overlay #sink-panel,
+body.player-overlay .now-playing-card[data-active='false'] {
+  display: none;
+}
+
+body.player-overlay #toast {
+  display: none !important;
 }

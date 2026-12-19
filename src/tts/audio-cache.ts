@@ -52,6 +52,7 @@ export class AudioLruCache {
 
   setPinnedId(id: string | null): void {
     this.pinnedId = id;
+    this.evictIfNeeded(id ?? undefined);
   }
 
   get(id: string): CachedAudioEntry | undefined {
@@ -76,7 +77,7 @@ export class AudioLruCache {
 
     this.entries.set(stored.id, stored);
     this.totalBytes += bytes;
-    this.evictIfNeeded();
+    this.evictIfNeeded(stored.id);
     return stored;
   }
 
@@ -86,7 +87,7 @@ export class AudioLruCache {
     this.pinnedId = null;
   }
 
-  private evictIfNeeded(): void {
+  private evictIfNeeded(protectedId?: string): void {
     if (this.entries.size <= 1) {
       return;
     }
@@ -97,7 +98,7 @@ export class AudioLruCache {
       if (withinCounts && withinBytes) {
         break;
       }
-      if (key === this.pinnedId && this.entries.size > 1) {
+      if ((key === this.pinnedId || key === protectedId) && this.entries.size > 1) {
         continue;
       }
       const victim = this.entries.get(key);
