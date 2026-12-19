@@ -406,4 +406,90 @@ describe('Standalone Node event-loop deadline timers', () => {
     expect(match).not.toBeNull();
     expect(Number(match![1])).toBeLessThan(2_000);
   });
+
+  it('keeps ObsBridge RPC callWithTimeout deadline timers refd until TimeoutError fires', async () => {
+    const [syncHangRes, setHangRes] = await Promise.all([
+      runStandalone(`
+        import { ObsBridge } from './src/obs/obs-bridge.ts';
+
+        const logs = [];
+        const bridge = new ObsBridge({
+          requestTimeoutMs: 60,
+          reconnectMs: 60_000,
+          clientFactory: () => ({
+            on() {},
+            removeAllListeners() {},
+            connect: async () => {},
+            disconnect: async () => {},
+            call: () => new Promise(() => {}),
+          }),
+        });
+
+        await bridge.start(
+          {
+            enabled: true,
+            url: 'ws://127.0.0.1:4455',
+            password: '',
+            playerInputName: 'TTS',
+            signalInputName: 'SIG',
+            streamAudioEnabled: true,
+          },
+          {
+            onHotkeyAction() {},
+            onConnectionChange() {},
+            onLog: (_level, message) => logs.push(message),
+          },
+        );
+
+        console.log('SYNC_LOGS:' + JSON.stringify(logs));
+      `),
+      runStandalone(`
+        import { ObsBridge, OBS_MONITOR_ONLY } from './src/obs/obs-bridge.ts';
+
+        const logs = [];
+        const bridge = new ObsBridge({
+          requestTimeoutMs: 60,
+          reconnectMs: 60_000,
+          clientFactory: () => ({
+            on() {},
+            removeAllListeners() {},
+            connect: async () => {},
+            disconnect: async () => {},
+            call: (type) => {
+              if (type === 'GetInputAudioMonitorType') {
+                return Promise.resolve({ monitorType: OBS_MONITOR_ONLY });
+              }
+              return new Promise(() => {});
+            },
+          }),
+        });
+
+        await bridge.start(
+          {
+            enabled: true,
+            url: 'ws://127.0.0.1:4455',
+            password: '',
+            playerInputName: 'TTS',
+            signalInputName: 'SIG',
+            streamAudioEnabled: false,
+          },
+          {
+            onHotkeyAction() {},
+            onConnectionChange() {},
+            onLog: (_level, message) => logs.push(message),
+          },
+        );
+
+        const ok = await bridge.setStreamAudioEnabled(true);
+        console.log('SET_RESULT:' + String(ok) + ':' + JSON.stringify(logs));
+      `),
+    ]);
+
+    expect(syncHangRes.exitCode).toBe(0);
+    expect(syncHangRes.stdout).toContain('GetInputAudioMonitorType timeout tras 60ms');
+
+    expect(setHangRes.exitCode).toBe(0);
+    expect(setHangRes.stdout).toContain('SET_RESULT:false:');
+    expect(setHangRes.stdout).toContain('SetInputAudioMonitorType timeout tras 60ms');
+  });
 });

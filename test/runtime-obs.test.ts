@@ -1651,4 +1651,201 @@ describe('ObsBridge epoch/seq, monitor sync, and exponential backoff', () => {
       await runtime.stop();
     }
   });
+
+  it('unblocks unsettled OBS client.call() on stop(), ConnectionClosed, and requestTimeoutMs without deadlocking RuntimeController or emitting stale connected status', async () => {
+    // 1) stop() unblocks permanently unsettled GetInputAudioMonitorType (real obs-websocket-js cleanup() behavior)
+    const client1 = new MockObsClient();
+    let getEntered = false;
+    client1.call = (type: any, data: any) => {
+      client1.calls.push({ type, data });
+      if (type === 'GetInputAudioMonitorType') {
+        getEntered = true;
+        return new Promise(() => {});
+      }
+      return Promise.resolve(undefined);
+    };
+
+    const changes1: Array<{ connected: boolean; streamAudio: boolean }> = [];
+    const bridge1 = new ObsBridge({
+      reconnectMs: 25,
+      requestTimeoutMs: 5_000,
+      clientFactory: () => client1,
+    });
+
+    const start1 = bridge1.start(
+      {
+        enabled: true,
+        url: 'ws://127.0.0.1:4455',
+        password: '',
+        playerInputName: 'P',
+        signalInputName: 'S',
+        streamAudioEnabled: false,
+      },
+      {
+        onConnectionChange: (connected, streamAudio) => changes1.push({ connected, streamAudio }),
+        onHotkeyAction: () => undefined,
+      },
+    );
+
+    await expect.poll(() => getEntered).toBe(true);
+    await bridge1.stop();
+    await start1;
+    expect(changes1.some((c) => c.connected)).toBe(false);
+    expect(client1.calls.map((c) => c.type)).toEqual(['GetInputAudioMonitorType']);
+
+    // 2) ConnectionClosed mid-sync unblocks unsettled GetInputAudioMonitorType without emitting connected: true
+    const client2 = new MockObsClient();
+    let get2Entered = false;
+    client2.call = (type: any, data: any) => {
+      client2.calls.push({ type, data });
+      if (type === 'GetInputAudioMonitorType') {
+        get2Entered = true;
+        return new Promise(() => {});
+      }
+      return Promise.resolve(undefined);
+    };
+    const changes2: Array<{ connected: boolean; streamAudio: boolean }> = [];
+    const bridge2 = new ObsBridge({
+      reconnectMs: 60_000,
+      requestTimeoutMs: 5_000,
+      clientFactory: () => client2,
+    });
+
+    const start2 = bridge2.start(
+      {
+        enabled: true,
+        url: 'ws://127.0.0.1:4455',
+        password: '',
+        playerInputName: 'P',
+        signalInputName: 'S',
+        streamAudioEnabled: false,
+      },
+      {
+        onConnectionChange: (connected, streamAudio) => changes2.push({ connected, streamAudio }),
+        onHotkeyAction: () => undefined,
+      },
+    );
+
+    await expect.poll(() => get2Entered).toBe(true);
+    client2.emit('ConnectionClosed');
+    await start2;
+    expect(changes2.some((c) => c.connected)).toBe(false);
+    await bridge2.stop();
+
+    // 3) requestTimeoutMs unblocks hanging SetInputAudioMonitorType and reverts streamAudio cleanly
+    const client3 = new MockObsClient();
+    client3.monitorType = OBS_MONITOR_ONLY;
+    client3.call = (type: any, data: any) => {
+      client3.calls.push({ type, data });
+      if (type === 'GetInputAudioMonitorType') {
+        return Promise.resolve({ monitorType: OBS_MONITOR_ONLY });
+      }
+      return new Promise(() => {});
+    };
+
+    const logs3: string[] = [];
+    const bridge3 = new ObsBridge({
+      reconnectMs: 60_000,
+      requestTimeoutMs: 40,
+      clientFactory: () => client3,
+    });
+    await bridge3.start(
+      {
+        enabled: true,
+        url: 'ws://127.0.0.1:4455',
+        password: '',
+        playerInputName: 'P',
+        signalInputName: 'S',
+        streamAudioEnabled: false,
+      },
+      {
+        onConnectionChange: () => undefined,
+        onHotkeyAction: () => undefined,
+        onLog: (_level, msg) => logs3.push(msg),
+      },
+    );
+
+    const applied = await bridge3.setStreamAudioEnabled(true);
+    expect(applied).toBe(false);
+    expect(bridge3.isStreamAudioEnabled()).toBe(false);
+    expect(logs3.some((m) => m.includes('SetInputAudioMonitorType timeout tras 40ms'))).toBe(true);
+    await bridge3.stop();
+
+    // 4) RuntimeController.stop() completes promptly when SetInputAudioMonitorType hangs, and late resolve never emits connected: true
+    const client4 = new MockObsClient();
+    client4.monitorType = OBS_MONITOR_ONLY;
+    let resolveLateSet: (() => void) | null = null;
+    client4.call = (type: any, data: any) => {
+      client4.calls.push({ type, data });
+      if (type === 'GetInputAudioMonitorType') {
+        return Promise.resolve({ monitorType: OBS_MONITOR_ONLY });
+      }
+      return new Promise<void>((resolve) => {
+        resolveLateSet = resolve;
+      });
+    };
+
+    const obsEvents4: Array<{ connected: boolean; streamAudio: boolean }> = [];
+    const configStore = new ConfigStore({
+      dbPath: ':memory:',
+      envDefaults: {
+        target: 'mock',
+        sourceMode: 'mock',
+        obs: {
+          enabled: true,
+          url: 'ws://127.0.0.1:4455',
+          password: '',
+          playerInputName: 'P',
+          signalInputName: 'S',
+          streamAudioEnabled: false,
+        },
+      },
+    });
+    const runtime = new RuntimeController({
+      configStore,
+      chatSource: new HybridChatSource({
+        mockFactory: () => ({
+          name: 'mock',
+          async start() {},
+          async stop() {},
+        }),
+      }),
+      ttsManager: new TtsManager({
+        edgeProvider: {
+          name: 'edge',
+          synthesize: async () => ({
+            buffer: Buffer.from('x'),
+            mimeType: 'audio/mpeg',
+            provider: 'edge',
+          }),
+        },
+      }),
+      obsBridge: new ObsBridge({
+        reconnectMs: 60_000,
+        requestTimeoutMs: 5_000,
+        clientFactory: () => client4,
+      }),
+    });
+
+    await runtime.start();
+    runtime.subscribe((msg) => {
+      if (msg.type === 'obs_status') {
+        obsEvents4.push(msg.payload);
+      }
+    });
+
+    const togglePromise = runtime.handleClientMessage({
+      type: 'set_stream_audio',
+      enabled: true,
+    });
+    await expect.poll(() => resolveLateSet !== null).toBe(true);
+
+    const stopPromise = runtime.stop();
+    await Promise.all([togglePromise, stopPromise]);
+
+    obsEvents4.length = 0;
+    resolveLateSet!();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(obsEvents4.some((e) => e.connected)).toBe(false);
+  });
 });

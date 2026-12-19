@@ -28,6 +28,7 @@ y este proyecto sigue [Versionado Semántico](https://semver.org/lang/es/).
 - Respuesta fresca de `PATCH /api/config` tras efectos secundarios lentos en OBS/YouTube, prevención de envíos superpuestos en `#btn-save-settings` y limpieza por generación de `dirtyFields` para no sobrescribir ediciones o silenciados realizados durante un guardado lento.
 - Reintento automático con backoff en objetivos `@handle` y `/channel/UC...` cuando resuelven transitoriamente a una transmisión recién finalizada o repetición (`is_replay`/`!is_live`), manteniendo `FatalSourceError` para `videoId` fijos.
 - Captura explícita de promesas en segundo plano en callbacks WebSocket/Runtime/OBS/fuentes para evitar rechazos no controlados (`unhandledRejection`) ante errores transitorios de SQLite o E/S.
+- `signal_epoch` distinto entre recargas en el mismo segundo en `obs-scripts/yt-chat-tts-hotkeys.lua` (`os.time()` + `obs.os_gettime_ns()` + contador persistido `signal_epoch_counter`), tiempo límite y cancelación en llamadas RPC de `ObsBridge` (`callWithTimeout`) para evitar bloqueos ante desconexión/parada, y configuración ESLint limpia para `public/**/*.js`.
 
 ## [1.0.0] - 2026-11-15
 
