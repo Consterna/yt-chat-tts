@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events';
+import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
 import {
   OBS_MONITOR_AND_OUTPUT,
@@ -413,6 +414,88 @@ describe('ObsBridge epoch/seq, monitor sync, and exponential backoff', () => {
       inputSettings: { epoch: 'e2', seq: 1, yt_tts_action: 'clear_queue' },
     });
     expect(actions).toEqual(['pause_resume', 'clear_queue']);
+
+    await bridge.stop();
+  });
+
+  it('accepts reset seq across same-second OBS hotkey script reload epochs', async () => {
+    const script = readFileSync(
+      new URL('../obs-scripts/yt-chat-tts-hotkeys.lua', import.meta.url),
+      'utf8',
+    );
+    expect(script).not.toContain('\r');
+    expect(script).not.toMatch(/\bmath\.randomseed\s*\(/);
+    expect(script).not.toMatch(/\bmath\.random\s*\(/);
+    expect(script).toMatch(/\bobs\.os_gettime_ns\s*\(/);
+    expect(script).toContain('signal_epoch_counter');
+    expect(script).toMatch(/\bobs\.obs_source_get_settings\s*\(/);
+    expect(script).toMatch(/\bobs\.obs_data_addref\s*\(/);
+    expect(script).toMatch(/\bobs\.obs_data_release\s*\(/);
+
+    const client = new MockObsClient();
+    const actions: string[] = [];
+    const bridge = new ObsBridge({
+      reconnectMs: 20,
+      clientFactory: () => client,
+    });
+
+    await bridge.start(
+      {
+        enabled: true,
+        url: 'ws://127.0.0.1:4455',
+        password: '',
+        playerInputName: 'YT Chat TTS Player',
+        signalInputName: 'YT Chat TTS Signal',
+        streamAudioEnabled: false,
+      },
+      {
+        onConnectionChange: () => undefined,
+        onHotkeyAction: (action) => actions.push(action),
+      },
+    );
+
+    const emitSignal = (epoch: string, seq: number, action: string) => {
+      client.emit('InputSettingsChanged', {
+        inputName: 'YT Chat TTS Signal',
+        inputSettings: { epoch, seq, yt_tts_action: action },
+      });
+    };
+
+    // Legacy epoch format prior to reload
+    emitSignal('1797658519-123456', 1, 'pause_resume');
+    emitSignal('1797658519-123456', 5, 'skip');
+    emitSignal('1797658519-123456', 3, 'clear_queue');
+
+    // Reload in the same second even if monotonic ns matches the previous random suffix
+    emitSignal('1797658519-123456-1', 1, 'clear_queue');
+    // Reload in the same second with incremented monotonic ns
+    emitSignal('1797658519-500000-2', 1, 'toggle_stream_audio');
+    emitSignal('1797658519-500000-2', 1, 'skip');
+    // Reload in the same second with identical monotonic ns and incremented counter
+    emitSignal('1797658519-500000-3', 1, 'pause_resume');
+    // Reload at > 2^53 ns uptime where only the counter distinguishes two loads
+    emitSignal('1797658519-43200000000000000-4', 4, 'skip');
+    emitSignal('1797658519-43200000000000000-5', 1, 'clear_queue');
+    emitSignal('1797658519-43200000000000000-5', 2, 'pause_resume');
+    emitSignal('1797658519-43200000000000000-5', 1, 'skip');
+    // Preload bump flushed on unload across source deletion + reload, full uint64 ns, and int32 wrap-around
+    emitSignal('1797658519-18446744073709551615-2147483647', 3, 'skip');
+    emitSignal('1797658519-18446744073709551615-1', 1, 'clear_queue');
+    emitSignal('1797658519-18446744073709551615-2', 1, 'toggle_stream_audio');
+
+    expect(actions).toEqual([
+      'pause_resume',
+      'skip',
+      'clear_queue',
+      'toggle_stream_audio',
+      'pause_resume',
+      'skip',
+      'clear_queue',
+      'pause_resume',
+      'skip',
+      'clear_queue',
+      'toggle_stream_audio',
+    ]);
 
     await bridge.stop();
   });
