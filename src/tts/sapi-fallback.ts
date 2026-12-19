@@ -170,7 +170,7 @@ export class SapiFallbackProvider implements TtsProvider {
   private disposed = false;
 
   constructor(options: SapiProviderOptions = {}) {
-    this.timeoutMs = options.timeoutMs ?? 8_000;
+    this.timeoutMs = options.timeoutMs ?? 12_000;
     this.tempDir = options.tempDir ?? os.tmpdir();
     this.platform = options.platform ?? process.platform;
     this.execFnProvided = Boolean(options.execFn);
@@ -446,6 +446,7 @@ export class SapiFallbackProvider implements TtsProvider {
     this.discardWorker();
 
     const args = [
+      '-NoLogo',
       '-NoProfile',
       '-NonInteractive',
       '-InputFormat',

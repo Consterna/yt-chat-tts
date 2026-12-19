@@ -1848,4 +1848,176 @@ describe('ObsBridge epoch/seq, monitor sync, and exponential backoff', () => {
     await new Promise((r) => setTimeout(r, 20));
     expect(obsEvents4.some((e) => e.connected)).toBe(false);
   });
+
+  it('prevents connectOnce() races across stale disconnectWithTimeout and avoids clobbering streamAudio on RPC failure', async () => {
+    // 1) stop() during reconnect stale-client teardown must not spawn or connect a new client
+    const clients1: MockObsClient[] = [];
+    let releaseStaleDisconnect1: (() => void) | null = null;
+    const bridge1 = new ObsBridge({
+      reconnectMs: 10,
+      connectTimeoutMs: 5_000,
+      clientFactory: () => {
+        const c = new MockObsClient();
+        if (clients1.length === 0) {
+          c.disconnect = () =>
+            new Promise<void>((resolve) => {
+              releaseStaleDisconnect1 = resolve;
+            });
+        }
+        clients1.push(c);
+        return c;
+      },
+    });
+
+    await bridge1.start(
+      {
+        enabled: true,
+        url: 'ws://127.0.0.1:4455',
+        password: '',
+        playerInputName: 'P',
+        signalInputName: 'S',
+        streamAudioEnabled: false,
+      },
+      {
+        onConnectionChange: () => undefined,
+        onHotkeyAction: () => undefined,
+      },
+    );
+    expect(clients1.length).toBe(1);
+
+    // Trigger reconnect teardown
+    clients1[0]!.emit('ConnectionClosed');
+    await expect.poll(() => releaseStaleDisconnect1 !== null).toBe(true);
+
+    // Stop while stale disconnect is paused, then let stale disconnect finish
+    await bridge1.stop();
+    releaseStaleDisconnect1!();
+    await new Promise((r) => setTimeout(r, 25));
+    expect(clients1.length).toBe(1);
+    expect(bridge1.isConnected()).toBe(false);
+
+    // 2) Concurrent start() during reconnect teardown must not be overwritten by stale connectOnce()
+    const clients2: MockObsClient[] = [];
+    let releaseStaleDisconnect2: (() => void) | null = null;
+    let releaseSecondConnect: (() => void) | null = null;
+    const bridge2 = new ObsBridge({
+      reconnectMs: 10,
+      connectTimeoutMs: 5_000,
+      clientFactory: () => {
+        const c = new MockObsClient();
+        if (clients2.length === 0) {
+          c.disconnect = () =>
+            new Promise<void>((resolve) => {
+              releaseStaleDisconnect2 = resolve;
+            });
+        } else if (clients2.length === 1) {
+          c.connect = () =>
+            new Promise<void>((resolve) => {
+              releaseSecondConnect = resolve;
+            });
+        }
+        clients2.push(c);
+        return c;
+      },
+    });
+
+    await bridge2.start(
+      {
+        enabled: true,
+        url: 'ws://127.0.0.1:4455',
+        password: '',
+        playerInputName: 'P',
+        signalInputName: 'S',
+        streamAudioEnabled: false,
+      },
+      {
+        onConnectionChange: () => undefined,
+        onHotkeyAction: () => undefined,
+      },
+    );
+
+    clients2[0]!.emit('ConnectionClosed');
+    await expect.poll(() => releaseStaleDisconnect2 !== null).toBe(true);
+
+    const restartPromise = bridge2.start(
+      {
+        enabled: true,
+        url: 'ws://127.0.0.1:4456',
+        password: '',
+        playerInputName: 'P',
+        signalInputName: 'S',
+        streamAudioEnabled: false,
+      },
+      {
+        onConnectionChange: () => undefined,
+        onHotkeyAction: () => undefined,
+      },
+    );
+    await expect.poll(() => releaseSecondConnect !== null).toBe(true);
+
+    // Stale disconnect finishes while new start() is still connecting -> must NOT create a 3rd client
+    releaseStaleDisconnect2!();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(clients2.length).toBe(2);
+
+    releaseSecondConnect!();
+    await restartPromise;
+    expect(bridge2.isConnected()).toBe(true);
+    await bridge2.stop();
+
+    // 3) setStreamAudioEnabled failure after InputAudioMonitorTypeChanged + ConnectionClosed
+    //    must keep fresher streamAudio=true and avoid emitting duplicate connected=false
+    const client3 = new MockObsClient();
+    client3.monitorType = OBS_MONITOR_ONLY;
+    let setStarted = false;
+    client3.call = (type: any, data: any) => {
+      client3.calls.push({ type, data });
+      if (type === 'GetInputAudioMonitorType') {
+        return Promise.resolve({ monitorType: OBS_MONITOR_ONLY });
+      }
+      setStarted = true;
+      return new Promise(() => {});
+    };
+
+    const changes3: Array<{ connected: boolean; streamAudio: boolean }> = [];
+    const bridge3 = new ObsBridge({
+      reconnectMs: 60_000,
+      requestTimeoutMs: 5_000,
+      clientFactory: () => client3,
+    });
+    await bridge3.start(
+      {
+        enabled: true,
+        url: 'ws://127.0.0.1:4455',
+        password: '',
+        playerInputName: 'P',
+        signalInputName: 'S',
+        streamAudioEnabled: false,
+      },
+      {
+        onConnectionChange: (connected, streamAudio) => changes3.push({ connected, streamAudio }),
+        onHotkeyAction: () => undefined,
+      },
+    );
+    changes3.length = 0;
+
+    const pendingSet = bridge3.setStreamAudioEnabled(true);
+    await expect.poll(() => setStarted).toBe(true);
+
+    // OBS notifies monitor type became MONITOR_AND_OUTPUT, then connection drops before RPC reply
+    client3.emit('InputAudioMonitorTypeChanged', {
+      inputName: 'P',
+      monitorType: OBS_MONITOR_AND_OUTPUT,
+    });
+    client3.emit('ConnectionClosed');
+
+    const ok = await pendingSet;
+    expect(ok).toBe(false);
+    expect(bridge3.isStreamAudioEnabled()).toBe(true);
+    expect(changes3).toEqual([
+      { connected: true, streamAudio: true },
+      { connected: false, streamAudio: true },
+    ]);
+    await bridge3.stop();
+  });
 });

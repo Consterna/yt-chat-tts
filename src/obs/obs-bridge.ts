@@ -199,7 +199,6 @@ export class ObsBridge {
     const client = this.client;
     const rpcSignal = this.rpcAbortController?.signal;
     const inputName = this.settings.playerInputName;
-    const prevStreamAudio = this.streamAudio;
     const monitorType = enabled ? OBS_MONITOR_AND_OUTPUT : OBS_MONITOR_ONLY;
     try {
       await this.callWithTimeout(
@@ -223,16 +222,14 @@ export class ObsBridge {
       if (this.stopped || this.client !== client) {
         return false;
       }
-      this.streamAudio = prevStreamAudio;
-      if (this.settings) {
-        this.settings = { ...this.settings, streamAudioEnabled: prevStreamAudio };
-      }
       const msg = err instanceof Error ? err.message : String(err);
       this.callbacks?.onLog?.(
         'warn',
         `No se pudo cambiar monitoreo de "${inputName}" en OBS: ${msg}`,
       );
-      this.callbacks?.onConnectionChange(this.connected, this.streamAudio);
+      if (this.connected) {
+        this.callbacks?.onConnectionChange(true, this.streamAudio);
+      }
       return false;
     }
   }
@@ -316,6 +313,7 @@ export class ObsBridge {
   }
 
   private async connectOnce(): Promise<void> {
+    const myStartEpoch = this.startEpoch;
     if (this.stopped || !this.settings || !this.settings.enabled) {
       return;
     }
@@ -333,6 +331,15 @@ export class ObsBridge {
       } catch {
         // Ignore stale client errors
       }
+    }
+
+    if (
+      this.stopped ||
+      !this.settings ||
+      !this.settings.enabled ||
+      myStartEpoch !== this.startEpoch
+    ) {
+      return;
     }
 
     const client = this.clientFactory();
@@ -498,8 +505,20 @@ export class ObsBridge {
         }
       });
 
-      if (this.stopped || this.client !== client) {
-        this.connecting = false;
+      if (this.stopped || this.client !== client || myStartEpoch !== this.startEpoch) {
+        if (this.client === client) {
+          this.connecting = false;
+          this.client = null;
+        }
+        if (this.rpcAbortController === rpcAbort) {
+          this.rpcAbortController = null;
+        }
+        rpcAbort.abort(new Error('OBS WebSocket detenido'));
+        try {
+          client.removeAllListeners();
+        } catch {
+          // Ignore stale client cleanup
+        }
         await this.disconnectWithTimeout(client).catch(() => undefined);
         return;
       }
@@ -509,18 +528,34 @@ export class ObsBridge {
       this.hasWarnedOffline = false;
       this.reconnectAttempts = 0;
       await this.syncMonitorTypeOnConnect(client, this.settings, rpcAbort.signal);
-      if (this.stopped || !this.connected || this.client !== client) {
+      if (
+        this.stopped ||
+        !this.connected ||
+        this.client !== client ||
+        myStartEpoch !== this.startEpoch
+      ) {
         return;
       }
       this.callbacks?.onConnectionChange(true, this.streamAudio);
       this.callbacks?.onLog?.('info', `Conectado a OBS WebSocket (${this.settings.url})`);
     } catch (err) {
-      this.connecting = false;
+      if (this.client === client) {
+        this.connecting = false;
+      }
       if (this.rpcAbortController === rpcAbort) {
         this.rpcAbortController = null;
       }
       rpcAbort.abort(err instanceof Error ? err : new Error(String(err)));
-      if (this.stopped || this.client !== client) {
+      if (this.stopped || this.client !== client || myStartEpoch !== this.startEpoch) {
+        if (this.client === client) {
+          this.client = null;
+          this.connected = false;
+        }
+        try {
+          client.removeAllListeners();
+        } catch {
+          // Ignore stale client cleanup
+        }
         await this.disconnectWithTimeout(client).catch(() => undefined);
         return;
       }
